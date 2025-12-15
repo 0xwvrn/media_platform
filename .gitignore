@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+*.log
+
+.agents/
+.claude/
+.windsurf/
+/src/generated/prisma
