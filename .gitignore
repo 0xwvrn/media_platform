@@ -2,8 +2,10 @@ node_modules/
 dist/
 .env
 *.log
+frontend/node_modules/
+
 
 .agents/
 .claude/
 .windsurf/
-src/generated
+backend/generated
