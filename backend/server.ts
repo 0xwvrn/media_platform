@@ -1,8 +1,8 @@
 import express from 'express';
 import cors from 'cors';
-import { env } from './config/env.js'
+import { env } from './config/env.js';
+import { prisma } from './config/db.js';
 import rootRouter from './routes/index.js';
-
 
 const app = express();
 

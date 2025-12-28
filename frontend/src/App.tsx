@@ -1,12 +1,17 @@
-import './App.css'
+import React from 'react';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { AuthCard } from './components/AuthCard';
+import { HomePage } from './pages/Home';
 
-function App() {
+const RootView: React.FC = () => {
+  const { isAuthenticated } = useAuth();
+  return isAuthenticated ? <HomePage /> : <AuthCard />;
+};
 
+export default function App() {
   return (
-    <>
-      Hello
-    </>
-  )
+    <AuthProvider>
+      <RootView />
+    </AuthProvider>
+  );
 }
-
-export default App

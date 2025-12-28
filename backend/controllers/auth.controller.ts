@@ -35,4 +35,24 @@ export class AuthController {
             })
         }
     }
+
+    async getMe(req: Request, res: Response, next: NextFunction) {
+        try {
+            const userId = (req as any).user?.userId;
+            if (!userId) {
+                res.status(401).json({ status: "error", message: "Unauthorized" });
+                return;
+            }
+            const user = await authService.getMe(userId);
+            res.status(200).json({
+                status: "success",
+                data: user,
+            });
+        } catch (err: any) {
+            res.status(404).json({
+                status: "error",
+                message: err.message || "User not found",
+            });
+        }
+    }
 }

@@ -67,6 +67,24 @@ export class AuthService {
         }
     }
 
+    async getMe(userId: string) {
+        const user = await prisma.user.findUnique({
+            where: { id: userId },
+            select: {
+                id: true,
+                email: true,
+                username: true,
+                createdAt: true,
+            },
+        });
+
+        if (!user) {
+            throw new Error("User not found");
+        }
+
+        return user;
+    }
+
     private generateToken(userId: string): string {
         return jwt.sign({userId}, env.JWT_SECRET, {
             expiresIn: env.JWT_EXPIRES_IN as any
