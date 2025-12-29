@@ -9,37 +9,62 @@ datasource db {
 
 enum MediaStatus {
   UPLOADING
-  READY
+  REASSEMBLING
   PROCESSING
+  READY
   FAILED
 }
 
 model User {
-  id String @id @default(uuid())
-  email String @unique
-  username String @unique
-  password String
+  id        String   @id @default(uuid())
+  email     String   @unique
+  username  String   @unique
+  password  String
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
-  media Media[]
+  media     Media[]
 
   @@map("users")
 }
 
 model Media {
-  id String @id @default(uuid())
-  ownerId String 
-  owner User @relation(fields: [ownerId], references: [id])
-  originalFilename String
+  id                String       @id @default(uuid())
+  ownerId           String
+  owner             User         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  originalFilename  String
   sanitizedFilename String
-  mimeType String
-  totalSize BigInt
-  filepath String?
-  status MediaStatus
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  mimeType          String
+  totalSize         BigInt
+  chunkCount        Int          @default(1)
+  uploadedChunks    Int          @default(0)
+  filepath          String?
+  duration          Float?
+  width             Int?
+  height            Int?
+  errorMessage      String?
+  status            MediaStatus  @default(UPLOADING)
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+  chunks            MediaChunk[]
 
   @@index([ownerId])
-  @@map("media")  
+  @@map("media")
 }
 
+model MediaChunk {
+  id         String   @id @default(uuid())
+  mediaId    String
+  media      Media    @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+  chunkIndex Int
+  byteStart  BigInt
+  byteEnd    BigInt
+  size       BigInt
+  storageKey String?
+  isUploaded Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([mediaId, chunkIndex])
+  @@index([mediaId])
+  @@map("media_chunks")
+}
