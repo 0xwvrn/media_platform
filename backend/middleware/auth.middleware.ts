@@ -13,17 +13,22 @@ export const authenticate = (
     res: Response,
     next: NextFunction
 ): void => {
+    let token: string | undefined;
     const authHeader = req.headers.authorization;
 
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+        token = authHeader.split(" ")[1];
+    } else if (req.query && typeof req.query.token === 'string') {
+        token = req.query.token;
+    }
+
+    if (!token) {
         res.status(401).json({
             status: "error",
-            message: "Auth token required (Bearer format)",
+            message: "Auth token required (Bearer format or ?token= query parameter)",
         })
         return;
     }
-
-    const token = authHeader.split(" ")[1];
 
     try {
         const decoded = jwt.verify(token, env.JWT_SECRET) as unknown as {userId: string};
