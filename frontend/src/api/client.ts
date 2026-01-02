@@ -18,7 +18,12 @@ export const apiClient = {
       ...(options.headers as Record<string, string>),
     };
 
-    if (!(options.body instanceof FormData)) {
+    if (
+      !(options.body instanceof FormData) &&
+      !(options.body instanceof Blob) &&
+      !(options.body instanceof ArrayBuffer) &&
+      !headers["Content-Type"]
+    ) {
       headers["Content-Type"] = "application/json";
     }
 
@@ -56,5 +61,19 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify(body),
     });
+  },
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  put<T = any>(endpoint: string, body: any, options: RequestInit = {}) {
+    return this.request<T>(endpoint, {
+      method: "PUT",
+      body,
+      ...options,
+    });
+  },
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  delete<T = any>(endpoint: string) {
+    return this.request<T>(endpoint, { method: "DELETE" });
   },
 };
