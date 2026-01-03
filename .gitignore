@@ -1,12 +1,20 @@
-node_modules/
-dist/
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Environment & runtime
 .env
 *.log
-frontend/node_modules/
+uploads/
 
-
+# Agent / IDE local directories
 .agents/
 .claude/
 .windsurf/
-backend/generated
-uploads/
