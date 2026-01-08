@@ -8,13 +8,12 @@ import aiofiles
 from backend.config import settings
 from backend.services.storage.base import ReassembledFile, StorageProvider
 
-STREAM_COPY_BLOCK_SIZE = 1024 * 1024  # 1 MiB sequential copy buffer
+STREAM_COPY_BLOCK_SIZE = 1024 * 1024
 
 
 def sanitize_filename(filename: str) -> str:
     basename = os.path.basename(filename).strip()
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "_", basename)
-    return cleaned or "unnamed.bin"
+    return re.sub(r"[^a-zA-Z0-9._-]", "_", basename) or "unnamed.bin"
 
 
 class LocalStorageProvider(StorageProvider):
@@ -32,10 +31,8 @@ class LocalStorageProvider(StorageProvider):
             if candidate.is_absolute()
             else (self.base_dir / candidate).resolve()
         )
-        try:
-            resolved.relative_to(self.base_dir)
-        except ValueError as exc:
-            raise ValueError("Resolved storage path escapes base directory") from exc
+        if not resolved.is_relative_to(self.base_dir):
+            raise ValueError("Resolved storage path escapes base directory")
         return resolved
 
     async def save_chunk(
@@ -69,23 +66,16 @@ class LocalStorageProvider(StorageProvider):
                 for key in chunk_keys:
                     chunk_path = self._resolve_safe_path(key)
                     async with aiofiles.open(chunk_path, "rb") as in_file:
-                        while True:
-                            block = await in_file.read(STREAM_COPY_BLOCK_SIZE)
-                            if not block:
-                                break
+                        while block := await in_file.read(STREAM_COPY_BLOCK_SIZE):
                             await out_file.write(block)
                             total_bytes += len(block)
 
             await asyncio.to_thread(os.replace, tmp_path, final_path)
         except Exception:
-            if tmp_path.exists():
-                await asyncio.to_thread(tmp_path.unlink, True)
+            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
             raise
 
-        # Clean up discrete chunk directory once assembled artifact is committed
-        chunk_dir = self.chunks_dir / media_id
-        if chunk_dir.exists():
-            await asyncio.to_thread(shutil.rmtree, chunk_dir, True)
+        await asyncio.to_thread(shutil.rmtree, self.chunks_dir / media_id, True)
 
         return ReassembledFile(
             filepath=str(final_path.relative_to(self.base_dir)),
@@ -94,8 +84,7 @@ class LocalStorageProvider(StorageProvider):
 
     async def get_file_size(self, filepath: str) -> int:
         full_path = self._resolve_safe_path(filepath)
-        stat = await asyncio.to_thread(full_path.stat)
-        return stat.st_size
+        return (await asyncio.to_thread(full_path.stat)).st_size
 
     async def stream_file(
         self,
@@ -110,8 +99,7 @@ class LocalStorageProvider(StorageProvider):
         async with aiofiles.open(full_path, "rb") as f:
             await f.seek(start)
             while remaining > 0:
-                to_read = min(block_size, remaining)
-                chunk = await f.read(to_read)
+                chunk = await f.read(min(block_size, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
@@ -121,17 +109,14 @@ class LocalStorageProvider(StorageProvider):
         self, media_id: str, filepath: str | None = None
     ) -> None:
         chunk_dir = self._resolve_safe_path(str(self.chunks_dir / media_id))
-        if chunk_dir.exists():
-            await asyncio.to_thread(shutil.rmtree, chunk_dir, True)
+        await asyncio.to_thread(shutil.rmtree, chunk_dir, True)
 
         if filepath:
             file_path = self._resolve_safe_path(filepath)
-            if file_path.exists():
-                await asyncio.to_thread(file_path.unlink, True)
+            await asyncio.to_thread(file_path.unlink, missing_ok=True)
 
         media_dir = self._resolve_safe_path(str(self.media_dir / media_id))
-        if media_dir.exists():
-            await asyncio.to_thread(shutil.rmtree, media_dir, True)
+        await asyncio.to_thread(shutil.rmtree, media_dir, True)
 
 
 default_storage = LocalStorageProvider()

@@ -3,18 +3,14 @@ from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_DURATION_UNITS = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
+
 
 def parse_duration(value: str) -> timedelta:
-    """Parse short duration strings like '7d', '24h', '30m', '60s' into a timedelta."""
     raw = value.strip().lower()
-    if raw.endswith("d"):
-        return timedelta(days=int(raw[:-1]))
-    if raw.endswith("h"):
-        return timedelta(hours=int(raw[:-1]))
-    if raw.endswith("m"):
-        return timedelta(minutes=int(raw[:-1]))
-    if raw.endswith("s"):
-        return timedelta(seconds=int(raw[:-1]))
+    unit = _DURATION_UNITS.get(raw[-1:])
+    if unit:
+        return timedelta(**{unit: int(raw[:-1])})
     return timedelta(seconds=int(raw))
 
 
@@ -33,16 +29,14 @@ class Settings(BaseSettings):
     JWT_SECRET: str = Field(min_length=16)
     JWT_EXPIRES_IN: str = "7d"
     STORAGE_DIR: str = "./uploads"
-    MAX_CHUNK_BYTES: int = 50 * 1024 * 1024  # 50 MiB per chunk
+    MAX_CHUNK_BYTES: int = 50 * 1024 * 1024
 
     @property
     def async_database_url(self) -> str:
-        url = self.DATABASE_URL
-        if url.startswith("postgresql://"):
-            return url.replace("postgresql://", "postgresql+asyncpg://", 1)
-        if url.startswith("postgres://"):
-            return url.replace("postgres://", "postgresql+asyncpg://", 1)
-        return url
+        for prefix in ("postgresql://", "postgres://"):
+            if self.DATABASE_URL.startswith(prefix):
+                return self.DATABASE_URL.replace(prefix, "postgresql+asyncpg://", 1)
+        return self.DATABASE_URL
 
     @property
     def jwt_expiration_delta(self) -> timedelta:

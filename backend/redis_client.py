@@ -38,12 +38,6 @@ async def publish_media_event(
     event_type: str,
     payload: dict[str, Any],
 ) -> None:
-    """Publish real-time telemetry events to Redis Pub/Sub channels.
-
-    Events are broadcast on both a media-scoped channel (`media:events:{media_id}`)
-    and a user-scoped channel (`media:events:user:{user_id}`) so TUI clients can
-    subscribe to either a single transfer or all active user transfers.
-    """
     if _redis_client is None:
         return
 
