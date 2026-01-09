@@ -1,12 +1,5 @@
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class ReassembledFile:
-    filepath: str
-    total_bytes: int
 
 
 class StorageProvider(ABC):
@@ -17,27 +10,17 @@ class StorageProvider(ABC):
         ...
 
     @abstractmethod
-    async def reassemble_file(
-        self, media_id: str, chunk_keys: list[str], filename: str
-    ) -> ReassembledFile:
-        ...
-
-    @abstractmethod
-    async def get_file_size(self, filepath: str) -> int:
-        ...
-
-    @abstractmethod
-    def stream_file(
+    def read_chunk(
         self,
-        filepath: str,
-        start: int,
-        end: int,
+        storage_key: str,
+        start: int = 0,
+        end: int | None = None,
         block_size: int = 64 * 1024,
     ) -> AsyncIterator[bytes]:
         ...
 
     @abstractmethod
     async def delete_media(
-        self, media_id: str, filepath: str | None = None
+        self, media_id: str, chunk_keys: list[str]
     ) -> None:
         ...

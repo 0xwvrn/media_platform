@@ -120,6 +120,22 @@ class MediaService:
                 status_code=400,
             )
 
+        expected_size = (
+            await db.execute(
+                select(MediaChunk.size).where(
+                    MediaChunk.media_id == media_id,
+                    MediaChunk.chunk_index == chunk_index,
+                )
+            )
+        ).scalar_one_or_none()
+        if expected_size is None:
+            raise MediaError("Chunk index record missing", status_code=404)
+        if len(chunk_data) != expected_size:
+            raise MediaError(
+                f"Chunk size mismatch: expected {expected_size} bytes, got {len(chunk_data)}",
+                status_code=400,
+            )
+
         storage_key = await self.storage.save_chunk(media_id, chunk_index, chunk_data)
 
         chunk = (
@@ -131,9 +147,7 @@ class MediaService:
                 )
                 .with_for_update()
             )
-        ).scalar_one_or_none()
-        if chunk is None:
-            raise MediaError("Chunk index record missing", status_code=404)
+        ).scalar_one()
 
         locked_media = (
             await db.execute(select(Media).where(Media.id == media_id).with_for_update())
@@ -144,7 +158,6 @@ class MediaService:
 
         chunk.is_uploaded = True
         chunk.storage_key = storage_key
-        chunk.size = len(chunk_data)
         await db.commit()
 
         uploaded = locked_media.uploaded_chunks
@@ -193,56 +206,23 @@ class MediaService:
                 status_code=400,
             )
 
-        media.status = MediaStatus.REASSEMBLING
+        media.total_size = sum(c.size for c in media.chunks)
+        media.status = MediaStatus.READY
+        media.error_message = None
         await db.commit()
+        await db.refresh(media)
 
         await publish_media_event(
             media_id=media_id,
-            event_type="upload.reassembling",
-            payload={"status": MediaStatus.REASSEMBLING.value},
+            event_type="upload.ready",
+            payload={
+                "status": media.status.value,
+                "chunk_count": media.chunk_count,
+                "total_size": media.total_size,
+            },
         )
 
-        try:
-            ordered_chunks = sorted(media.chunks, key=lambda c: c.chunk_index)
-            chunk_keys = [c.storage_key for c in ordered_chunks if c.storage_key]
-            assembled = await self.storage.reassemble_file(
-                media_id=media_id,
-                chunk_keys=chunk_keys,
-                filename=media.original_filename,
-            )
-
-            media.filepath = assembled.filepath
-            media.total_size = assembled.total_bytes
-            media.status = MediaStatus.READY
-            media.error_message = None
-            await db.commit()
-            await db.refresh(media)
-
-            await publish_media_event(
-                media_id=media_id,
-                event_type="upload.ready",
-                payload={
-                    "status": media.status.value,
-                    "filepath": media.filepath,
-                    "total_size": media.total_size,
-                },
-            )
-
-            return MediaItemResponse.model_validate(media)
-        except Exception as exc:
-            media.status = MediaStatus.FAILED
-            media.error_message = str(exc) or "Stream reassembly failed"
-            await db.commit()
-
-            await publish_media_event(
-                media_id=media_id,
-                event_type="upload.failed",
-                payload={
-                    "status": MediaStatus.FAILED.value,
-                    "error": media.error_message,
-                },
-            )
-            raise MediaError(media.error_message, status_code=500) from exc
+        return MediaItemResponse.model_validate(media)
 
     async def get_upload_status(
         self, db: AsyncSession, media_id: str
@@ -285,10 +265,10 @@ class MediaService:
         media = (
             await db.execute(select(Media).where(Media.id == media_id))
         ).scalar_one_or_none()
-        if media is None or not media.filepath:
+        if media is None or media.status != MediaStatus.READY:
             raise MediaError("Media file not found or not yet ready", status_code=404)
 
-        total_size = await self.storage.get_file_size(media.filepath)
+        total_size = media.total_size
         if total_size == 0:
             raise MediaError("Stored media file is empty", status_code=404)
 
@@ -303,8 +283,40 @@ class MediaService:
                 raise MediaError("Requested range not satisfiable", status_code=416)
             is_partial = True
 
+        chunks = (
+            await db.execute(
+                select(MediaChunk)
+                .where(
+                    MediaChunk.media_id == media_id,
+                    MediaChunk.is_uploaded.is_(True),
+                    MediaChunk.byte_end >= start,
+                    MediaChunk.byte_start <= end,
+                )
+                .order_by(MediaChunk.chunk_index.asc())
+            )
+        ).scalars().all()
+
+        chunk_slices = [
+            (
+                chunk.storage_key,
+                max(0, start - chunk.byte_start),
+                min(chunk.size - 1, end - chunk.byte_start),
+            )
+            for chunk in chunks
+            if chunk.storage_key
+        ]
+        if not chunk_slices:
+            raise MediaError("Stored media chunks not found", status_code=404)
+
+        async def _reconstruct_stream() -> AsyncIterator[bytes]:
+            for storage_key, local_start, local_end in chunk_slices:
+                async for block in self.storage.read_chunk(
+                    storage_key, start=local_start, end=local_end
+                ):
+                    yield block
+
         return StreamDescriptor(
-            stream=self.storage.stream_file(media.filepath, start=start, end=end),
+            stream=_reconstruct_stream(),
             mime_type=media.mime_type,
             total_size=total_size,
             start=start,
@@ -316,12 +328,17 @@ class MediaService:
         self, db: AsyncSession, media_id: str
     ) -> dict[str, bool]:
         media = (
-            await db.execute(select(Media).where(Media.id == media_id))
+            await db.execute(
+                select(Media)
+                .options(selectinload(Media.chunks))
+                .where(Media.id == media_id)
+            )
         ).scalar_one_or_none()
         if media is None:
             raise MediaError("Media not found", status_code=404)
 
-        await self.storage.delete_media(media_id, media.filepath)
+        chunk_keys = [c.storage_key for c in media.chunks if c.storage_key]
+        await self.storage.delete_media(media_id, chunk_keys)
         await db.delete(media)
         await db.commit()
 

@@ -16,7 +16,8 @@ class Settings(BaseSettings):
     DATABASE_URL: str
     REDIS_URL: str = "redis://localhost:6379"
     STORAGE_DIR: str = "./uploads"
-    MAX_CHUNK_BYTES: int = 50 * 1024 * 1024
+    DEFAULT_CHUNK_SIZE: int = 8 * 1024 * 1024
+    MAX_CHUNK_BYTES: int = 10 * 1024 * 1024
 
     @property
     def async_database_url(self) -> str:

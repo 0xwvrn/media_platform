@@ -6,9 +6,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 import aiofiles
 from backend.config import settings
-from backend.services.storage.base import ReassembledFile, StorageProvider
-
-STREAM_COPY_BLOCK_SIZE = 1024 * 1024
+from backend.services.storage.base import StorageProvider
 
 
 def sanitize_filename(filename: str) -> str:
@@ -20,9 +18,7 @@ class LocalStorageProvider(StorageProvider):
     def __init__(self, base_dir: Path | None = None) -> None:
         self.base_dir = (base_dir or settings.storage_path).resolve()
         self.chunks_dir = self.base_dir / "chunks"
-        self.media_dir = self.base_dir / "media"
         self.chunks_dir.mkdir(parents=True, exist_ok=True)
-        self.media_dir.mkdir(parents=True, exist_ok=True)
 
     def _resolve_safe_path(self, relative_or_abs: str) -> Path:
         candidate = Path(relative_or_abs)
@@ -50,51 +46,17 @@ class LocalStorageProvider(StorageProvider):
 
         return str(final_path.relative_to(self.base_dir))
 
-    async def reassemble_file(
-        self, media_id: str, chunk_keys: list[str], filename: str
-    ) -> ReassembledFile:
-        target_dir = self._resolve_safe_path(str(self.media_dir / media_id))
-        target_dir.mkdir(parents=True, exist_ok=True)
-
-        safe_name = sanitize_filename(filename)
-        final_path = target_dir / safe_name
-        tmp_path = target_dir / f"{safe_name}.tmp"
-
-        total_bytes = 0
-        try:
-            async with aiofiles.open(tmp_path, "wb") as out_file:
-                for key in chunk_keys:
-                    chunk_path = self._resolve_safe_path(key)
-                    async with aiofiles.open(chunk_path, "rb") as in_file:
-                        while block := await in_file.read(STREAM_COPY_BLOCK_SIZE):
-                            await out_file.write(block)
-                            total_bytes += len(block)
-
-            await asyncio.to_thread(os.replace, tmp_path, final_path)
-        except Exception:
-            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
-            raise
-
-        await asyncio.to_thread(shutil.rmtree, self.chunks_dir / media_id, True)
-
-        return ReassembledFile(
-            filepath=str(final_path.relative_to(self.base_dir)),
-            total_bytes=total_bytes,
-        )
-
-    async def get_file_size(self, filepath: str) -> int:
-        full_path = self._resolve_safe_path(filepath)
-        return (await asyncio.to_thread(full_path.stat)).st_size
-
-    async def stream_file(
+    async def read_chunk(
         self,
-        filepath: str,
-        start: int,
-        end: int,
+        storage_key: str,
+        start: int = 0,
+        end: int | None = None,
         block_size: int = 64 * 1024,
     ) -> AsyncIterator[bytes]:
-        full_path = self._resolve_safe_path(filepath)
-        remaining = max(0, end - start + 1)
+        full_path = self._resolve_safe_path(storage_key)
+        file_size = (await asyncio.to_thread(full_path.stat)).st_size
+        clamped_end = file_size - 1 if end is None else min(end, file_size - 1)
+        remaining = max(0, clamped_end - start + 1)
 
         async with aiofiles.open(full_path, "rb") as f:
             await f.seek(start)
@@ -106,17 +68,14 @@ class LocalStorageProvider(StorageProvider):
                 yield chunk
 
     async def delete_media(
-        self, media_id: str, filepath: str | None = None
+        self, media_id: str, chunk_keys: list[str]
     ) -> None:
+        for key in chunk_keys:
+            chunk_path = self._resolve_safe_path(key)
+            await asyncio.to_thread(chunk_path.unlink, missing_ok=True)
+
         chunk_dir = self._resolve_safe_path(str(self.chunks_dir / media_id))
         await asyncio.to_thread(shutil.rmtree, chunk_dir, True)
-
-        if filepath:
-            file_path = self._resolve_safe_path(filepath)
-            await asyncio.to_thread(file_path.unlink, missing_ok=True)
-
-        media_dir = self._resolve_safe_path(str(self.media_dir / media_id))
-        await asyncio.to_thread(shutil.rmtree, media_dir, True)
 
 
 default_storage = LocalStorageProvider()

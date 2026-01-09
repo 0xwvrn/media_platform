@@ -10,7 +10,7 @@ from backend.main import app, lifespan
 
 
 @pytest.mark.asyncio
-async def test_health_and_full_chunked_pipeline_with_pubsub():
+async def test_health_and_chunk_at_rest_pipeline_with_pubsub():
     async with lifespan(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -102,18 +102,33 @@ async def test_health_and_full_chunked_pipeline_with_pubsub():
                 media_data = complete_res.json()["data"]
                 assert media_data["status"] == "READY"
                 assert media_data["total_size"] == total_size
+                assert media_data["filepath"] is None
 
-                assembled_path = settings.storage_path / media_data["filepath"]
-                assert assembled_path.exists()
-                assert hashlib.sha256(assembled_path.read_bytes()).hexdigest() == expected_sha256
+                chunk_dir = settings.storage_path / "chunks" / media_id
+                assert sorted(p.name for p in chunk_dir.iterdir()) == [
+                    "chunk_0.bin",
+                    "chunk_1.bin",
+                    "chunk_2.bin",
+                ]
 
-                stream_res = await client.get(
+                # Cross-chunk byte-range reconstruction spanning chunk 0 -> chunk 1
+                range_start = chunk_size - 512
+                range_end = chunk_size + 511
+                range_res = await client.get(
                     f"/api/media/{media_id}/stream",
-                    headers={"Range": "bytes=0-1023"},
+                    headers={"Range": f"bytes={range_start}-{range_end}"},
                 )
-                assert stream_res.status_code == 206
-                assert stream_res.headers["content-range"] == f"bytes 0-1023/{total_size}"
-                assert stream_res.content == payload[:1024]
+                assert range_res.status_code == 206
+                assert (
+                    range_res.headers["content-range"]
+                    == f"bytes {range_start}-{range_end}/{total_size}"
+                )
+                assert range_res.content == payload[range_start : range_end + 1]
+
+                # Full stream reconstruction must match original payload bit-for-bit
+                full_res = await client.get(f"/api/media/{media_id}/stream")
+                assert full_res.status_code == 200
+                assert hashlib.sha256(full_res.content).hexdigest() == expected_sha256
 
                 list_res = await client.get("/api/media")
                 assert list_res.status_code == 200
@@ -121,14 +136,13 @@ async def test_health_and_full_chunked_pipeline_with_pubsub():
 
                 del_res = await client.delete(f"/api/media/{media_id}")
                 assert del_res.status_code == 200
-                assert not assembled_path.exists()
+                assert not chunk_dir.exists()
 
                 await asyncio.sleep(0.1)
                 await drain_pubsub()
                 event_names = [e["event"] for e in received_events]
                 assert "upload.init" in event_names
                 assert "upload.chunk" in event_names
-                assert "upload.reassembling" in event_names
                 assert "upload.ready" in event_names
                 assert "media.deleted" in event_names
             finally:
