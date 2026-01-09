@@ -3,7 +3,6 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.config import settings
 from backend.db import get_db
-from backend.dependencies.auth import get_current_user_id
 from backend.schemas.media import CompleteUploadRequest, InitUploadRequest
 from backend.services.media_service import media_service
 
@@ -11,11 +10,8 @@ router = APIRouter(prefix="/media", tags=["media"])
 
 
 @router.get("", status_code=status.HTTP_200_OK)
-async def list_media(
-    user_id: str = Depends(get_current_user_id),
-    db: AsyncSession = Depends(get_db),
-):
-    items = await media_service.list_user_media(db, user_id)
+async def list_media(db: AsyncSession = Depends(get_db)):
+    items = await media_service.list_media(db)
     return {
         "status": "success",
         "data": [item.model_dump(mode="json") for item in items],
@@ -25,10 +21,9 @@ async def list_media(
 @router.post("/upload/init", status_code=status.HTTP_201_CREATED)
 async def init_upload(
     payload: InitUploadRequest,
-    user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await media_service.init_upload(db, user_id, payload)
+    result = await media_service.init_upload(db, payload)
     return {"status": "success", "data": result.model_dump(mode="json")}
 
 
@@ -37,7 +32,6 @@ async def upload_chunk(
     request: Request,
     x_media_id: str = Header(..., alias="x-media-id"),
     x_chunk_index: int = Header(..., alias="x-chunk-index"),
-    user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
     content_length = request.headers.get("content-length", "")
@@ -61,7 +55,6 @@ async def upload_chunk(
 
     result = await media_service.upload_chunk(
         db,
-        user_id=user_id,
         media_id=x_media_id,
         chunk_index=x_chunk_index,
         chunk_data=body,
@@ -72,20 +65,18 @@ async def upload_chunk(
 @router.get("/upload/{media_id}/status", status_code=status.HTTP_200_OK)
 async def get_upload_status(
     media_id: str,
-    user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await media_service.get_upload_status(db, user_id, media_id)
+    result = await media_service.get_upload_status(db, media_id)
     return {"status": "success", "data": result.model_dump(mode="json")}
 
 
 @router.post("/upload/complete", status_code=status.HTTP_200_OK)
 async def complete_upload(
     payload: CompleteUploadRequest,
-    user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await media_service.complete_upload(db, user_id, payload.media_id)
+    result = await media_service.complete_upload(db, payload.media_id)
     return {"status": "success", "data": result.model_dump(mode="json")}
 
 
@@ -93,12 +84,10 @@ async def complete_upload(
 async def stream_media(
     media_id: str,
     range_header: str | None = Header(default=None, alias="Range"),
-    user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
     descriptor = await media_service.get_media_stream(
         db,
-        user_id=user_id,
         media_id=media_id,
         range_header=range_header,
     )
@@ -125,8 +114,7 @@ async def stream_media(
 @router.delete("/{media_id}", status_code=status.HTTP_200_OK)
 async def delete_media(
     media_id: str,
-    user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await media_service.delete_media(db, user_id, media_id)
+    result = await media_service.delete_media(db, media_id)
     return {"status": "success", "data": result}

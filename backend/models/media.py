@@ -1,7 +1,6 @@
 import enum
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -18,9 +17,6 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from backend.db import Base
 
-if TYPE_CHECKING:
-    from backend.models.user import User
-
 
 class MediaStatus(str, enum.Enum):
     UPLOADING = "UPLOADING"
@@ -35,12 +31,6 @@ class Media(Base):
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
-    )
-    owner_id: Mapped[str] = mapped_column(
-        String(36),
-        ForeignKey("users.id", ondelete="CASCADE"),
-        index=True,
-        nullable=False,
     )
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     sanitized_filename: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -68,7 +58,6 @@ class Media(Base):
         nullable=False,
     )
 
-    owner: Mapped["User"] = relationship("User", back_populates="media")
     chunks: Mapped[list["MediaChunk"]] = relationship(
         "MediaChunk",
         back_populates="media",

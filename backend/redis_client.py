@@ -33,7 +33,6 @@ def get_redis() -> Redis:
 
 async def publish_media_event(
     *,
-    user_id: str,
     media_id: str,
     event_type: str,
     payload: dict[str, Any],
@@ -45,7 +44,6 @@ async def publish_media_event(
         {
             "event": event_type,
             "media_id": media_id,
-            "user_id": user_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "data": payload,
         }
@@ -53,8 +51,8 @@ async def publish_media_event(
 
     try:
         pipe = _redis_client.pipeline()
+        pipe.publish("media:events", envelope)
         pipe.publish(f"media:events:{media_id}", envelope)
-        pipe.publish(f"media:events:user:{user_id}", envelope)
         await pipe.execute()
     except Exception as exc:
         logger.warning("Failed to publish telemetry event %s: %s", event_type, exc)

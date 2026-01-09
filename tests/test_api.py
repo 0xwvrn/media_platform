@@ -2,7 +2,6 @@ import asyncio
 import hashlib
 import json
 import os
-import uuid
 import pytest
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
@@ -19,49 +18,9 @@ async def test_health_and_full_chunked_pipeline_with_pubsub():
             assert health_res.status_code == 200
             assert health_res.json()["data"] == {"postgres": "ok", "redis": "ok"}
 
-            unique = uuid.uuid4().hex[:8]
-            email = f"user_{unique}@example.com"
-            username = f"user_{unique}"
-            password = "strongpassword123"
-
-            signup_res = await client.post(
-                "/api/auth/signup",
-                json={"email": email, "username": username, "password": password},
-            )
-            assert signup_res.status_code == 201, signup_res.text
-            signup_data = signup_res.json()["data"]
-            user_id = signup_data["user"]["id"]
-            auth_headers = {"Authorization": f"Bearer {signup_data['token']}"}
-
-            dup_res = await client.post(
-                "/api/auth/signup",
-                json={"email": email, "username": f"other_{unique}", "password": password},
-            )
-            assert dup_res.status_code == 409
-
-            bad_signin = await client.post(
-                "/api/auth/signin",
-                json={"email": email, "password": "wrongpassword"},
-            )
-            assert bad_signin.status_code == 401
-
-            signin_res = await client.post(
-                "/api/auth/signin",
-                json={"email": email, "password": password},
-            )
-            assert signin_res.status_code == 200
-            assert signin_res.json()["data"]["user"]["id"] == user_id
-
-            me_res = await client.get("/api/auth/me", headers=auth_headers)
-            assert me_res.status_code == 200
-            assert me_res.json()["data"]["username"] == username
-
-            unauth_res = await client.get("/api/auth/me")
-            assert unauth_res.status_code == 401
-
             sub_redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
             pubsub = sub_redis.pubsub()
-            channel = f"media:events:user:{user_id}"
+            channel = "media:events"
             await pubsub.subscribe(channel)
             sub_ack = await pubsub.get_message(
                 ignore_subscribe_messages=False, timeout=1.0
@@ -84,7 +43,6 @@ async def test_health_and_full_chunked_pipeline_with_pubsub():
                 return await client.put(
                     "/api/media/upload/chunk",
                     headers={
-                        **auth_headers,
                         "Content-Type": "application/octet-stream",
                         "x-media-id": media_id,
                         "x-chunk-index": str(idx),
@@ -100,7 +58,6 @@ async def test_health_and_full_chunked_pipeline_with_pubsub():
 
                 init_res = await client.post(
                     "/api/media/upload/init",
-                    headers=auth_headers,
                     json={
                         "filename": "clip_test.mp4",
                         "total_size": total_size,
@@ -122,17 +79,13 @@ async def test_health_and_full_chunked_pipeline_with_pubsub():
                 assert retry_res.status_code == 200
                 assert retry_res.json()["data"]["uploaded_chunks"] == 2
 
-                status_res = await client.get(
-                    f"/api/media/upload/{media_id}/status",
-                    headers=auth_headers,
-                )
+                status_res = await client.get(f"/api/media/upload/{media_id}/status")
                 assert status_res.status_code == 200
                 assert status_res.json()["data"]["uploaded_chunks"] == 2
                 assert status_res.json()["data"]["missing_chunk_indexes"] == [1]
 
                 premature = await client.post(
                     "/api/media/upload/complete",
-                    headers=auth_headers,
                     json={"media_id": media_id},
                 )
                 assert premature.status_code == 400
@@ -143,7 +96,6 @@ async def test_health_and_full_chunked_pipeline_with_pubsub():
 
                 complete_res = await client.post(
                     "/api/media/upload/complete",
-                    headers=auth_headers,
                     json={"media_id": media_id},
                 )
                 assert complete_res.status_code == 200, complete_res.text
@@ -157,19 +109,17 @@ async def test_health_and_full_chunked_pipeline_with_pubsub():
 
                 stream_res = await client.get(
                     f"/api/media/{media_id}/stream",
-                    headers={**auth_headers, "Range": "bytes=0-1023"},
+                    headers={"Range": "bytes=0-1023"},
                 )
                 assert stream_res.status_code == 206
                 assert stream_res.headers["content-range"] == f"bytes 0-1023/{total_size}"
                 assert stream_res.content == payload[:1024]
 
-                list_res = await client.get("/api/media", headers=auth_headers)
+                list_res = await client.get("/api/media")
                 assert list_res.status_code == 200
                 assert any(m["id"] == media_id for m in list_res.json()["data"])
 
-                del_res = await client.delete(
-                    f"/api/media/{media_id}", headers=auth_headers
-                )
+                del_res = await client.delete(f"/api/media/{media_id}")
                 assert del_res.status_code == 200
                 assert not assembled_path.exists()
 

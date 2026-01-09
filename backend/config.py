@@ -1,17 +1,6 @@
-from datetime import timedelta
 from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
-_DURATION_UNITS = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
-
-
-def parse_duration(value: str) -> timedelta:
-    raw = value.strip().lower()
-    unit = _DURATION_UNITS.get(raw[-1:])
-    if unit:
-        return timedelta(**{unit: int(raw[:-1])})
-    return timedelta(seconds=int(raw))
 
 
 class Settings(BaseSettings):
@@ -26,8 +15,6 @@ class Settings(BaseSettings):
     ENV: str = Field(default="development", alias="NODE_ENV")
     DATABASE_URL: str
     REDIS_URL: str = "redis://localhost:6379"
-    JWT_SECRET: str = Field(min_length=16)
-    JWT_EXPIRES_IN: str = "7d"
     STORAGE_DIR: str = "./uploads"
     MAX_CHUNK_BYTES: int = 50 * 1024 * 1024
 
@@ -37,10 +24,6 @@ class Settings(BaseSettings):
             if self.DATABASE_URL.startswith(prefix):
                 return self.DATABASE_URL.replace(prefix, "postgresql+asyncpg://", 1)
         return self.DATABASE_URL
-
-    @property
-    def jwt_expiration_delta(self) -> timedelta:
-        return parse_duration(self.JWT_EXPIRES_IN)
 
     @property
     def storage_path(self) -> Path:

@@ -45,10 +45,9 @@ class MediaService:
         self.storage = storage
 
     async def init_upload(
-        self, db: AsyncSession, user_id: str, data: InitUploadRequest
+        self, db: AsyncSession, data: InitUploadRequest
     ) -> InitUploadResponse:
         media = Media(
-            owner_id=user_id,
             original_filename=data.filename,
             sanitized_filename=sanitize_filename(data.filename),
             mime_type=data.mime_type,
@@ -79,7 +78,6 @@ class MediaService:
         await db.refresh(media)
 
         await publish_media_event(
-            user_id=user_id,
             media_id=media.id,
             event_type="upload.init",
             payload={
@@ -102,18 +100,15 @@ class MediaService:
         self,
         db: AsyncSession,
         *,
-        user_id: str,
         media_id: str,
         chunk_index: int,
         chunk_data: bytes,
     ) -> UploadChunkResponse:
         media = (
-            await db.execute(
-                select(Media).where(Media.id == media_id, Media.owner_id == user_id)
-            )
+            await db.execute(select(Media).where(Media.id == media_id))
         ).scalar_one_or_none()
         if media is None:
-            raise MediaError("Media not found or unauthorized", status_code=404)
+            raise MediaError("Media not found", status_code=404)
         if media.status != MediaStatus.UPLOADING:
             raise MediaError(
                 f"Cannot upload chunk while media is in status {media.status.value}",
@@ -157,7 +152,6 @@ class MediaService:
         progress = _calc_progress(uploaded, total)
 
         await publish_media_event(
-            user_id=user_id,
             media_id=media_id,
             event_type="upload.chunk",
             payload={
@@ -178,17 +172,17 @@ class MediaService:
         )
 
     async def complete_upload(
-        self, db: AsyncSession, user_id: str, media_id: str
+        self, db: AsyncSession, media_id: str
     ) -> MediaItemResponse:
         media = (
             await db.execute(
                 select(Media)
                 .options(selectinload(Media.chunks))
-                .where(Media.id == media_id, Media.owner_id == user_id)
+                .where(Media.id == media_id)
             )
         ).scalar_one_or_none()
         if media is None:
-            raise MediaError("Media not found or unauthorized", status_code=404)
+            raise MediaError("Media not found", status_code=404)
 
         missing = [
             c.chunk_index for c in media.chunks if not c.is_uploaded or not c.storage_key
@@ -203,7 +197,6 @@ class MediaService:
         await db.commit()
 
         await publish_media_event(
-            user_id=user_id,
             media_id=media_id,
             event_type="upload.reassembling",
             payload={"status": MediaStatus.REASSEMBLING.value},
@@ -226,7 +219,6 @@ class MediaService:
             await db.refresh(media)
 
             await publish_media_event(
-                user_id=user_id,
                 media_id=media_id,
                 event_type="upload.ready",
                 payload={
@@ -243,7 +235,6 @@ class MediaService:
             await db.commit()
 
             await publish_media_event(
-                user_id=user_id,
                 media_id=media_id,
                 event_type="upload.failed",
                 payload={
@@ -254,13 +245,13 @@ class MediaService:
             raise MediaError(media.error_message, status_code=500) from exc
 
     async def get_upload_status(
-        self, db: AsyncSession, user_id: str, media_id: str
+        self, db: AsyncSession, media_id: str
     ) -> UploadStatusResponse:
         media = (
             await db.execute(
                 select(Media)
                 .options(selectinload(Media.chunks))
-                .where(Media.id == media_id, Media.owner_id == user_id)
+                .where(Media.id == media_id)
             )
         ).scalar_one_or_none()
         if media is None:
@@ -278,15 +269,9 @@ class MediaService:
             missing_chunk_indexes=missing,
         )
 
-    async def list_user_media(
-        self, db: AsyncSession, user_id: str
-    ) -> list[MediaItemResponse]:
+    async def list_media(self, db: AsyncSession) -> list[MediaItemResponse]:
         items = (
-            await db.execute(
-                select(Media)
-                .where(Media.owner_id == user_id)
-                .order_by(Media.created_at.desc())
-            )
+            await db.execute(select(Media).order_by(Media.created_at.desc()))
         ).scalars().all()
         return [MediaItemResponse.model_validate(m) for m in items]
 
@@ -294,14 +279,11 @@ class MediaService:
         self,
         db: AsyncSession,
         *,
-        user_id: str,
         media_id: str,
         range_header: str | None = None,
     ) -> StreamDescriptor:
         media = (
-            await db.execute(
-                select(Media).where(Media.id == media_id, Media.owner_id == user_id)
-            )
+            await db.execute(select(Media).where(Media.id == media_id))
         ).scalar_one_or_none()
         if media is None or not media.filepath:
             raise MediaError("Media file not found or not yet ready", status_code=404)
@@ -331,12 +313,10 @@ class MediaService:
         )
 
     async def delete_media(
-        self, db: AsyncSession, user_id: str, media_id: str
+        self, db: AsyncSession, media_id: str
     ) -> dict[str, bool]:
         media = (
-            await db.execute(
-                select(Media).where(Media.id == media_id, Media.owner_id == user_id)
-            )
+            await db.execute(select(Media).where(Media.id == media_id))
         ).scalar_one_or_none()
         if media is None:
             raise MediaError("Media not found", status_code=404)
@@ -346,7 +326,6 @@ class MediaService:
         await db.commit()
 
         await publish_media_event(
-            user_id=user_id,
             media_id=media_id,
             event_type="media.deleted",
             payload={"media_id": media_id},
