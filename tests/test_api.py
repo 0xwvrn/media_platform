@@ -6,7 +6,7 @@ from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
 from backend.config import settings
 from backend.main import app, lifespan
-from backend.queue import QUEUE_JOBS, MediaJob
+from backend.redis import QUEUE_JOBS, MediaJob
 
 
 @pytest.mark.asyncio
@@ -16,13 +16,12 @@ async def test_health_and_chunked_upload_queue_pipeline():
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             health_res = await client.get("/health")
             assert health_res.status_code == 200
-            assert health_res.json()["data"] == {"postgres": "ok", "redis": "ok"}
+            assert health_res.json() == {"postgres": "ok", "redis": "ok"}
 
             redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
             await redis_client.delete(QUEUE_JOBS)
             pubsub = redis_client.pubsub()
-            channel = "media:events"
-            await pubsub.subscribe(channel)
+            await pubsub.subscribe("media:events")
             sub_ack = await pubsub.get_message(
                 ignore_subscribe_messages=False, timeout=1.0
             )
@@ -67,7 +66,7 @@ async def test_health_and_chunked_upload_queue_pipeline():
                     },
                 )
                 assert init_res.status_code == 201, init_res.text
-                media_id = init_res.json()["data"]["media_id"]
+                media_id = init_res.json()["media_id"]
 
                 for idx in (0, 2):
                     res = await put_chunk(
@@ -79,12 +78,12 @@ async def test_health_and_chunked_upload_queue_pipeline():
 
                 retry_res = await put_chunk(media_id, 0, payload[:chunk_size])
                 assert retry_res.status_code == 200
-                assert retry_res.json()["data"]["uploaded_chunks"] == 2
+                assert retry_res.json()["uploaded_chunks"] == 2
 
                 status_res = await client.get(f"/api/media/upload/{media_id}/status")
                 assert status_res.status_code == 200
-                assert status_res.json()["data"]["uploaded_chunks"] == 2
-                assert status_res.json()["data"]["missing_chunk_indexes"] == [1]
+                assert status_res.json()["uploaded_chunks"] == 2
+                assert status_res.json()["missing_chunk_indexes"] == [1]
 
                 premature = await client.post(
                     "/api/media/upload/complete",
@@ -96,25 +95,23 @@ async def test_health_and_chunked_upload_queue_pipeline():
                     media_id, 1, payload[chunk_size : 2 * chunk_size]
                 )
                 assert res_1.status_code == 200
-                assert res_1.json()["data"]["is_complete"] is True
+                assert res_1.json()["is_complete"] is True
 
                 complete_res = await client.post(
                     "/api/media/upload/complete",
                     json={"media_id": media_id},
                 )
                 assert complete_res.status_code == 200, complete_res.text
-                media_data = complete_res.json()["data"]
+                media_data = complete_res.json()
                 assert media_data["status"] == "PROCESSING"
                 assert media_data["total_size"] == total_size
 
-                # Duplicate complete call must be rejected
                 dup_complete = await client.post(
                     "/api/media/upload/complete",
                     json={"media_id": media_id},
                 )
                 assert dup_complete.status_code == 409
 
-                # Verify discrete chunks remain unmerged on disk
                 chunk_dir = settings.storage_path / "chunks" / media_id
                 assert sorted(p.name for p in chunk_dir.iterdir()) == [
                     "chunk_0.bin",
@@ -122,7 +119,6 @@ async def test_health_and_chunked_upload_queue_pipeline():
                     "chunk_2.bin",
                 ]
 
-                # Verify MediaJob landed in Redis queue:media:jobs
                 raw_job = await redis_client.rpop(QUEUE_JOBS)
                 assert raw_job is not None
                 job = MediaJob.model_validate_json(raw_job)
@@ -133,7 +129,7 @@ async def test_health_and_chunked_upload_queue_pipeline():
 
                 list_res = await client.get("/api/media")
                 assert list_res.status_code == 200
-                assert any(m["id"] == media_id for m in list_res.json()["data"])
+                assert any(m["id"] == media_id for m in list_res.json())
 
                 del_res = await client.delete(f"/api/media/{media_id}")
                 assert del_res.status_code == 200
@@ -147,6 +143,6 @@ async def test_health_and_chunked_upload_queue_pipeline():
                 assert "upload.queued" in event_names
                 assert "media.deleted" in event_names
             finally:
-                await pubsub.unsubscribe(channel)
+                await pubsub.unsubscribe("media:events")
                 await pubsub.aclose()
                 await redis_client.aclose()

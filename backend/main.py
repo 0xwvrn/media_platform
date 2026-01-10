@@ -1,14 +1,11 @@
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
 from sqlalchemy import text
 from backend.config import settings
 from backend.db import AsyncSessionLocal, engine
-from backend.redis_client import close_redis, get_redis, init_redis
-from backend.routes.media import router as media_router
-from backend.services.media_service import MediaError
+from backend.media import router as media_router
+from backend.redis import close_redis, get_redis, init_redis
 
 logging.basicConfig(
     level=logging.INFO,
@@ -21,50 +18,15 @@ logger = logging.getLogger("backend.main")
 async def lifespan(_app: FastAPI):
     async with engine.connect() as conn:
         await conn.execute(text("SELECT 1"))
-    logger.info("Connected to PostgreSQL database successfully")
-
     await init_redis()
     try:
         yield
     finally:
         await close_redis()
         await engine.dispose()
-        logger.info("Closed Redis and PostgreSQL connections")
 
 
-app = FastAPI(
-    title="Media Processing Platform API",
-    version="0.1.0",
-    lifespan=lifespan,
-)
-
-
-@app.exception_handler(HTTPException)
-async def http_exception_handler(_request: Request, exc: HTTPException):
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"status": "error", "message": str(exc.detail)},
-    )
-
-
-@app.exception_handler(MediaError)
-async def media_exception_handler(_request: Request, exc: MediaError):
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"status": "error", "message": exc.message},
-    )
-
-
-@app.exception_handler(RequestValidationError)
-async def validation_exception_handler(_request: Request, exc: RequestValidationError):
-    return JSONResponse(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-        content={
-            "status": "error",
-            "message": "validation failed",
-            "errors": exc.errors(),
-        },
-    )
+app = FastAPI(title="Media Processing Platform", version="0.1.0", lifespan=lifespan)
 
 
 @app.get("/health", tags=["system"])
@@ -72,13 +34,7 @@ async def health_check():
     async with AsyncSessionLocal() as session:
         await session.execute(text("SELECT 1"))
     redis_ok = await get_redis().ping()
-    return {
-        "status": "success",
-        "data": {
-            "postgres": "ok",
-            "redis": "ok" if redis_ok else "error",
-        },
-    }
+    return {"postgres": "ok", "redis": "ok" if redis_ok else "error"}
 
 
 app.include_router(media_router, prefix="/api")

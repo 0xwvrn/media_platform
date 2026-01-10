@@ -1,13 +1,32 @@
 import json
 import logging
+import uuid
 from datetime import datetime, timezone
 from typing import Any
+from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 from backend.config import settings
 
 logger = logging.getLogger("backend.redis")
 
+QUEUE_JOBS = "queue:media:jobs"
+QUEUE_RETRY = "queue:media:retry"
+QUEUE_DLQ = "queue:media:dlq"
+INFLIGHT_PREFIX = "queue:media:inflight:"
+HEARTBEAT_PREFIX = "worker:heartbeat:"
+
 _redis_client: Redis | None = None
+
+
+class MediaJob(BaseModel):
+    job_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    media_id: str
+    original_filename: str
+    mime_type: str
+    attempts: int = 0
+    max_retries: int = 3
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    last_error: str | None = None
 
 
 async def init_redis() -> Redis:
@@ -29,6 +48,11 @@ def get_redis() -> Redis:
     if _redis_client is None:
         raise RuntimeError("Redis client is not initialized")
     return _redis_client
+
+
+async def enqueue_media_job(redis: Redis, job: MediaJob) -> str:
+    await redis.lpush(QUEUE_JOBS, job.model_dump_json())
+    return job.job_id
 
 
 async def publish_media_event(
