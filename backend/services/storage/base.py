@@ -1,5 +1,4 @@
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
 
 
 class StorageProvider(ABC):
@@ -10,13 +9,7 @@ class StorageProvider(ABC):
         ...
 
     @abstractmethod
-    def read_chunk(
-        self,
-        storage_key: str,
-        start: int = 0,
-        end: int | None = None,
-        block_size: int = 64 * 1024,
-    ) -> AsyncIterator[bytes]:
+    async def read_chunk(self, storage_key: str) -> bytes:
         ...
 
     @abstractmethod

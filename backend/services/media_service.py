@@ -1,11 +1,9 @@
-import re
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from backend.models.media import Media, MediaChunk, MediaStatus
-from backend.redis_client import publish_media_event
+from backend.queue import MediaJob, enqueue_media_job
+from backend.redis_client import get_redis, publish_media_event
 from backend.schemas.media import (
     InitUploadRequest,
     InitUploadResponse,
@@ -16,24 +14,12 @@ from backend.schemas.media import (
 from backend.services.storage import StorageProvider, default_storage
 from backend.services.storage.local import sanitize_filename
 
-RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$")
-
 
 class MediaError(Exception):
     def __init__(self, message: str, status_code: int = 400) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
-
-
-@dataclass(frozen=True)
-class StreamDescriptor:
-    stream: AsyncIterator[bytes]
-    mime_type: str
-    total_size: int
-    start: int
-    end: int
-    is_partial: bool
 
 
 def _calc_progress(uploaded: int, total: int) -> float:
@@ -194,9 +180,15 @@ class MediaService:
                 .where(Media.id == media_id)
             )
         ).scalar_one_or_none()
-        if media is None:
-            raise MediaError("Media not found", status_code=404)
 
+        if media is None:
+            raise MediaError("media not found", status_code=404)
+        if media.status != MediaStatus.UPLOADING:
+            raise MediaError(
+                f"Upload cannot be completed while media is in status {media.status.value}",
+                status_code=409
+            )
+        
         missing = [
             c.chunk_index for c in media.chunks if not c.is_uploaded or not c.storage_key
         ]
@@ -207,15 +199,37 @@ class MediaService:
             )
 
         media.total_size = sum(c.size for c in media.chunks)
-        media.status = MediaStatus.READY
+        media.status = MediaStatus.PROCESSING
         media.error_message = None
         await db.commit()
         await db.refresh(media)
 
+        job = MediaJob(
+            media_id=media.id,
+            original_filename=media.original_filename,
+            mime_type=media.mime_type
+        )
+        try:
+            job_id = await enqueue_media_job(get_redis(), job)
+        except Exception as e:
+            media.status = MediaStatus.FAILED
+            media.error_message = f"failed to enqueue processing job: {e}"
+            await db.commit()
+            await publish_media_event(
+                media_id=media_id,
+                event_type="upload.failed",
+                payload={
+                    "status": MediaStatus.FAILED.value,
+                    "error": media.error_message
+                }
+            )
+            raise MediaError(media.error_message, status_code=503) from e
+        
         await publish_media_event(
             media_id=media_id,
-            event_type="upload.ready",
+            event_type="upload.queued",
             payload={
+                "job_id": job_id,
                 "status": media.status.value,
                 "chunk_count": media.chunk_count,
                 "total_size": media.total_size,
@@ -255,75 +269,6 @@ class MediaService:
         ).scalars().all()
         return [MediaItemResponse.model_validate(m) for m in items]
 
-    async def get_media_stream(
-        self,
-        db: AsyncSession,
-        *,
-        media_id: str,
-        range_header: str | None = None,
-    ) -> StreamDescriptor:
-        media = (
-            await db.execute(select(Media).where(Media.id == media_id))
-        ).scalar_one_or_none()
-        if media is None or media.status != MediaStatus.READY:
-            raise MediaError("Media file not found or not yet ready", status_code=404)
-
-        total_size = media.total_size
-        if total_size == 0:
-            raise MediaError("Stored media file is empty", status_code=404)
-
-        start, end, is_partial = 0, total_size - 1, False
-        if range_header:
-            match = RANGE_RE.match(range_header.strip())
-            if not match:
-                raise MediaError("Malformed Range header", status_code=416)
-            start = int(match.group(1))
-            end = int(match.group(2)) if match.group(2) else total_size - 1
-            if start >= total_size or end < start or end >= total_size:
-                raise MediaError("Requested range not satisfiable", status_code=416)
-            is_partial = True
-
-        chunks = (
-            await db.execute(
-                select(MediaChunk)
-                .where(
-                    MediaChunk.media_id == media_id,
-                    MediaChunk.is_uploaded.is_(True),
-                    MediaChunk.byte_end >= start,
-                    MediaChunk.byte_start <= end,
-                )
-                .order_by(MediaChunk.chunk_index.asc())
-            )
-        ).scalars().all()
-
-        chunk_slices = [
-            (
-                chunk.storage_key,
-                max(0, start - chunk.byte_start),
-                min(chunk.size - 1, end - chunk.byte_start),
-            )
-            for chunk in chunks
-            if chunk.storage_key
-        ]
-        if not chunk_slices:
-            raise MediaError("Stored media chunks not found", status_code=404)
-
-        async def _reconstruct_stream() -> AsyncIterator[bytes]:
-            for storage_key, local_start, local_end in chunk_slices:
-                async for block in self.storage.read_chunk(
-                    storage_key, start=local_start, end=local_end
-                ):
-                    yield block
-
-        return StreamDescriptor(
-            stream=_reconstruct_stream(),
-            mime_type=media.mime_type,
-            total_size=total_size,
-            start=start,
-            end=end,
-            is_partial=is_partial,
-        )
-
     async def delete_media(
         self, db: AsyncSession, media_id: str
     ) -> dict[str, bool]:
@@ -348,6 +293,5 @@ class MediaService:
             payload={"media_id": media_id},
         )
         return {"deleted": True}
-
 
 media_service = MediaService()

@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import json
 import os
 import pytest
@@ -7,10 +6,11 @@ from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
 from backend.config import settings
 from backend.main import app, lifespan
+from backend.queue import QUEUE_JOBS, MediaJob
 
 
 @pytest.mark.asyncio
-async def test_health_and_chunk_at_rest_pipeline_with_pubsub():
+async def test_health_and_chunked_upload_queue_pipeline():
     async with lifespan(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -18,8 +18,9 @@ async def test_health_and_chunk_at_rest_pipeline_with_pubsub():
             assert health_res.status_code == 200
             assert health_res.json()["data"] == {"postgres": "ok", "redis": "ok"}
 
-            sub_redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
-            pubsub = sub_redis.pubsub()
+            redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+            await redis_client.delete(QUEUE_JOBS)
+            pubsub = redis_client.pubsub()
             channel = "media:events"
             await pubsub.subscribe(channel)
             sub_ack = await pubsub.get_message(
@@ -54,7 +55,6 @@ async def test_health_and_chunk_at_rest_pipeline_with_pubsub():
                 chunk_size = 1024 * 1024
                 payload = os.urandom(2 * chunk_size + 512 * 1024)
                 total_size = len(payload)
-                expected_sha256 = hashlib.sha256(payload).hexdigest()
 
                 init_res = await client.post(
                     "/api/media/upload/init",
@@ -100,10 +100,17 @@ async def test_health_and_chunk_at_rest_pipeline_with_pubsub():
                 )
                 assert complete_res.status_code == 200, complete_res.text
                 media_data = complete_res.json()["data"]
-                assert media_data["status"] == "READY"
+                assert media_data["status"] == "PROCESSING"
                 assert media_data["total_size"] == total_size
-                assert media_data["filepath"] is None
 
+                # Duplicate complete call must be rejected
+                dup_complete = await client.post(
+                    "/api/media/upload/complete",
+                    json={"media_id": media_id},
+                )
+                assert dup_complete.status_code == 409
+
+                # Verify discrete chunks remain unmerged on disk
                 chunk_dir = settings.storage_path / "chunks" / media_id
                 assert sorted(p.name for p in chunk_dir.iterdir()) == [
                     "chunk_0.bin",
@@ -111,24 +118,14 @@ async def test_health_and_chunk_at_rest_pipeline_with_pubsub():
                     "chunk_2.bin",
                 ]
 
-                # Cross-chunk byte-range reconstruction spanning chunk 0 -> chunk 1
-                range_start = chunk_size - 512
-                range_end = chunk_size + 511
-                range_res = await client.get(
-                    f"/api/media/{media_id}/stream",
-                    headers={"Range": f"bytes={range_start}-{range_end}"},
-                )
-                assert range_res.status_code == 206
-                assert (
-                    range_res.headers["content-range"]
-                    == f"bytes {range_start}-{range_end}/{total_size}"
-                )
-                assert range_res.content == payload[range_start : range_end + 1]
-
-                # Full stream reconstruction must match original payload bit-for-bit
-                full_res = await client.get(f"/api/media/{media_id}/stream")
-                assert full_res.status_code == 200
-                assert hashlib.sha256(full_res.content).hexdigest() == expected_sha256
+                # Verify MediaJob landed in Redis queue:media:jobs
+                raw_job = await redis_client.rpop(QUEUE_JOBS)
+                assert raw_job is not None
+                job = MediaJob.model_validate_json(raw_job)
+                assert job.media_id == media_id
+                assert job.original_filename == "clip_test.mp4"
+                assert job.mime_type == "video/mp4"
+                assert job.attempts == 0
 
                 list_res = await client.get("/api/media")
                 assert list_res.status_code == 200
@@ -143,9 +140,9 @@ async def test_health_and_chunk_at_rest_pipeline_with_pubsub():
                 event_names = [e["event"] for e in received_events]
                 assert "upload.init" in event_names
                 assert "upload.chunk" in event_names
-                assert "upload.ready" in event_names
+                assert "upload.queued" in event_names
                 assert "media.deleted" in event_names
             finally:
                 await pubsub.unsubscribe(channel)
                 await pubsub.aclose()
-                await sub_redis.aclose()
+                await redis_client.aclose()

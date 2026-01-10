@@ -1,5 +1,4 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.config import settings
 from backend.db import get_db
@@ -78,37 +77,6 @@ async def complete_upload(
 ):
     result = await media_service.complete_upload(db, payload.media_id)
     return {"status": "success", "data": result.model_dump(mode="json")}
-
-
-@router.get("/{media_id}/stream")
-async def stream_media(
-    media_id: str,
-    range_header: str | None = Header(default=None, alias="Range"),
-    db: AsyncSession = Depends(get_db),
-):
-    descriptor = await media_service.get_media_stream(
-        db,
-        media_id=media_id,
-        range_header=range_header,
-    )
-
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Content-Length": str(descriptor.end - descriptor.start + 1),
-    }
-    status_code = status.HTTP_200_OK
-    if descriptor.is_partial:
-        status_code = status.HTTP_206_PARTIAL_CONTENT
-        headers["Content-Range"] = (
-            f"bytes {descriptor.start}-{descriptor.end}/{descriptor.total_size}"
-        )
-
-    return StreamingResponse(
-        descriptor.stream,
-        status_code=status_code,
-        media_type=descriptor.mime_type,
-        headers=headers,
-    )
 
 
 @router.delete("/{media_id}", status_code=status.HTTP_200_OK)

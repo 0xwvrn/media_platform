@@ -2,7 +2,6 @@ import asyncio
 import os
 import re
 import shutil
-from collections.abc import AsyncIterator
 from pathlib import Path
 import aiofiles
 from backend.config import settings
@@ -46,26 +45,10 @@ class LocalStorageProvider(StorageProvider):
 
         return str(final_path.relative_to(self.base_dir))
 
-    async def read_chunk(
-        self,
-        storage_key: str,
-        start: int = 0,
-        end: int | None = None,
-        block_size: int = 64 * 1024,
-    ) -> AsyncIterator[bytes]:
+    async def read_chunk(self, storage_key: str) -> bytes:
         full_path = self._resolve_safe_path(storage_key)
-        file_size = (await asyncio.to_thread(full_path.stat)).st_size
-        clamped_end = file_size - 1 if end is None else min(end, file_size - 1)
-        remaining = max(0, clamped_end - start + 1)
-
         async with aiofiles.open(full_path, "rb") as f:
-            await f.seek(start)
-            while remaining > 0:
-                chunk = await f.read(min(block_size, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                yield chunk
+            return await f.read()
 
     async def delete_media(
         self, media_id: str, chunk_keys: list[str]
