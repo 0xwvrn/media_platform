@@ -136,7 +136,9 @@ class MediaService:
         ).scalar_one()
 
         locked_media = (
-            await db.execute(select(Media).where(Media.id == media_id).with_for_update())
+            await db.execute(
+                select(Media).where(Media.id == media_id).with_for_update()
+            )
         ).scalar_one()
 
         if not chunk.is_uploaded:
@@ -186,11 +188,13 @@ class MediaService:
         if media.status != MediaStatus.UPLOADING:
             raise MediaError(
                 f"Upload cannot be completed while media is in status {media.status.value}",
-                status_code=409
+                status_code=409,
             )
-        
+
         missing = [
-            c.chunk_index for c in media.chunks if not c.is_uploaded or not c.storage_key
+            c.chunk_index
+            for c in media.chunks
+            if not c.is_uploaded or not c.storage_key
         ]
         if missing:
             raise MediaError(
@@ -207,7 +211,7 @@ class MediaService:
         job = MediaJob(
             media_id=media.id,
             original_filename=media.original_filename,
-            mime_type=media.mime_type
+            mime_type=media.mime_type,
         )
         try:
             job_id = await enqueue_media_job(get_redis(), job)
@@ -220,11 +224,11 @@ class MediaService:
                 event_type="upload.failed",
                 payload={
                     "status": MediaStatus.FAILED.value,
-                    "error": media.error_message
-                }
+                    "error": media.error_message,
+                },
             )
             raise MediaError(media.error_message, status_code=503) from e
-        
+
         await publish_media_event(
             media_id=media_id,
             event_type="upload.queued",
@@ -265,13 +269,13 @@ class MediaService:
 
     async def list_media(self, db: AsyncSession) -> list[MediaItemResponse]:
         items = (
-            await db.execute(select(Media).order_by(Media.created_at.desc()))
-        ).scalars().all()
+            (await db.execute(select(Media).order_by(Media.created_at.desc())))
+            .scalars()
+            .all()
+        )
         return [MediaItemResponse.model_validate(m) for m in items]
 
-    async def delete_media(
-        self, db: AsyncSession, media_id: str
-    ) -> dict[str, bool]:
+    async def delete_media(self, db: AsyncSession, media_id: str) -> dict[str, bool]:
         media = (
             await db.execute(
                 select(Media)
@@ -293,5 +297,6 @@ class MediaService:
             payload={"media_id": media_id},
         )
         return {"deleted": True}
+
 
 media_service = MediaService()

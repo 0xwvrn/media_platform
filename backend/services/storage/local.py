@@ -30,9 +30,7 @@ class LocalStorageProvider(StorageProvider):
             raise ValueError("Resolved storage path escapes base directory")
         return resolved
 
-    async def save_chunk(
-        self, media_id: str, chunk_index: int, data: bytes
-    ) -> str:
+    async def save_chunk(self, media_id: str, chunk_index: int, data: bytes) -> str:
         media_chunk_dir = self._resolve_safe_path(str(self.chunks_dir / media_id))
         media_chunk_dir.mkdir(parents=True, exist_ok=True)
 
@@ -50,9 +48,7 @@ class LocalStorageProvider(StorageProvider):
         async with aiofiles.open(full_path, "rb") as f:
             return await f.read()
 
-    async def delete_media(
-        self, media_id: str, chunk_keys: list[str]
-    ) -> None:
+    async def delete_media(self, media_id: str, chunk_keys: list[str]) -> None:
         for key in chunk_keys:
             chunk_path = self._resolve_safe_path(key)
             await asyncio.to_thread(chunk_path.unlink, missing_ok=True)

@@ -56,9 +56,7 @@ async def media_exception_handler(_request: Request, exc: MediaError):
 
 
 @app.exception_handler(RequestValidationError)
-async def validation_exception_handler(
-    _request: Request, exc: RequestValidationError
-):
+async def validation_exception_handler(_request: Request, exc: RequestValidationError):
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={

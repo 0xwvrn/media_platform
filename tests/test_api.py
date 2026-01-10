@@ -71,7 +71,9 @@ async def test_health_and_chunked_upload_queue_pipeline():
 
                 for idx in (0, 2):
                     res = await put_chunk(
-                        media_id, idx, payload[idx * chunk_size : (idx + 1) * chunk_size]
+                        media_id,
+                        idx,
+                        payload[idx * chunk_size : (idx + 1) * chunk_size],
                     )
                     assert res.status_code == 200, res.text
 
@@ -90,7 +92,9 @@ async def test_health_and_chunked_upload_queue_pipeline():
                 )
                 assert premature.status_code == 400
 
-                res_1 = await put_chunk(media_id, 1, payload[chunk_size : 2 * chunk_size])
+                res_1 = await put_chunk(
+                    media_id, 1, payload[chunk_size : 2 * chunk_size]
+                )
                 assert res_1.status_code == 200
                 assert res_1.json()["data"]["is_complete"] is True
 
