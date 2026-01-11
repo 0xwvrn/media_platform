@@ -1,0 +1,120 @@
+import asyncio
+import logging
+import signal
+import uuid
+from sqlalchemy import select
+from backend.db import AsyncSessionLocal, engine
+from backend.models import Media, MediaStatus
+from backend.redis import (
+    INFLIGHT_PREFIX,
+    QUEUE_JOBS,
+    MediaJob,
+    close_redis,
+    get_redis,
+    init_redis,
+    publish_media_event,
+)
+from worker.heartbeat import heartbeat_loop, reaper_loop
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("worker")
+
+
+class MediaWorker:
+    def __init__(self, concurrency: int = 2, worker_id: str | None = None) -> None:
+        self.worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+        self.inflight_key = f"{INFLIGHT_PREFIX}{self.worker_id}"
+        self.semaphore = asyncio.Semaphore(concurrency)
+        self.stop = asyncio.Event()
+        self.active_tasks: set[asyncio.Task] = set()
+
+    async def process_job(self, job: MediaJob) -> None:
+        async with AsyncSessionLocal() as db:
+            media = (
+                await db.execute(select(Media).where(Media.id == job.media_id))
+            ).scalar_one_or_none()
+            if media is None:
+                return
+            media.status = MediaStatus.READY
+            media.error_message = None
+            await db.commit()
+
+        await publish_media_event(
+            media_id=job.media_id,
+            event_type="processing.ready",
+            payload={"job_id": job.job_id, "status": MediaStatus.READY.value},
+        )
+
+    async def _run_job(self, raw_payload: str) -> None:
+        redis = get_redis()
+        try:
+            job = MediaJob.model_validate_json(raw_payload)
+            logger.info("[%s] Processing job %s", self.worker_id, job.job_id)
+
+            await publish_media_event(
+                media_id=job.media_id,
+                event_type="processing.started",
+                payload={"job_id": job.job_id, "worker_id": self.worker_id},
+            )
+            await self.process_job(job)
+        except Exception as exc:
+            logger.exception("[%s] Job failed: %s", self.worker_id, exc)
+        finally:
+            await redis.lrem(self.inflight_key, 1, raw_payload)
+            self.semaphore.release()
+
+    async def run(self) -> None:
+        redis = await init_redis()
+        bg_tasks = [
+            asyncio.create_task(heartbeat_loop(redis, self.worker_id, self.stop)),
+            asyncio.create_task(reaper_loop(redis, self.stop)),
+        ]
+
+        logger.info("Worker %s started", self.worker_id)
+        try:
+            while not self.stop.is_set():
+                await self.semaphore.acquire()
+                if self.stop.is_set():
+                    self.semaphore.release()
+                    break
+
+                try:
+                    raw = await redis.blmove(
+                        QUEUE_JOBS,
+                        self.inflight_key,
+                        timeout=2,
+                        src="RIGHT",
+                        dest="LEFT",
+                    )
+                except TimeoutError:
+                    self.semaphore.release()
+                    continue
+                if raw is None:
+                    self.semaphore.release()
+                    continue
+
+                task = asyncio.create_task(self._run_job(raw))
+                self.active_tasks.add(task)
+                task.add_done_callback(self.active_tasks.discard)
+        finally:
+            self.stop.set()
+            await asyncio.gather(*self.active_tasks, return_exceptions=True)
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+            await close_redis()
+            await engine.dispose()
+            logger.info("Worker %s stopped", self.worker_id)
+
+
+async def _serve() -> None:
+    worker = MediaWorker()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, worker.stop.set)
+    await worker.run()
+
+
+if __name__ == "__main__":
+    asyncio.run(_serve())
