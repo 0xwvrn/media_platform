@@ -124,13 +124,6 @@ async def upload_chunk(
     chunk_index: int = Header(..., alias="x-chunk-index"),
     db: AsyncSession = Depends(get_db),
 ):
-    content_length = request.headers.get("content-length", "")
-    if content_length.isdigit() and int(content_length) > settings.MAX_CHUNK_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"Chunk exceeds max size ({settings.MAX_CHUNK_BYTES} bytes)",
-        )
-
     body = await request.body()
     if not body:
         raise HTTPException(status_code=400, detail="Chunk binary payload required")
@@ -188,27 +181,18 @@ async def upload_chunk(
 
     uploaded = locked_media.uploaded_chunks
     total = locked_media.chunk_count
-    progress = _progress(uploaded, total)
-
-    await publish_media_event(
-        media_id=media_id,
-        event_type="upload.chunk",
-        payload={
-            "chunk_index": chunk_index,
-            "uploaded_chunks": uploaded,
-            "chunk_count": total,
-            "progress_percent": progress,
-        },
-    )
-
-    return {
-        "media_id": media_id,
+    progress_data = {
         "chunk_index": chunk_index,
         "uploaded_chunks": uploaded,
         "chunk_count": total,
-        "progress_percent": progress,
-        "is_complete": uploaded >= total,
+        "progress_percent": _progress(uploaded, total),
     }
+
+    await publish_media_event(
+        media_id=media_id, event_type="upload.chunk", payload=progress_data
+    )
+
+    return {"media_id": media_id, **progress_data, "is_complete": uploaded >= total}
 
 
 @router.get("/upload/{media_id}/status")

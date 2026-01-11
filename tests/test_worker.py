@@ -74,7 +74,6 @@ async def test_worker_consumes_queued_job_end_to_end():
         await pubsub.get_message(ignore_subscribe_messages=False, timeout=1.0)
 
         transport = ASGITransport(app=app)
-        media_id = None
         worker = MediaWorker(concurrency=2, worker_id="worker-e2e-test")
         worker_task = asyncio.create_task(worker.run())
 
@@ -114,7 +113,6 @@ async def test_worker_consumes_queued_job_end_to_end():
                 assert complete_res.status_code == 200
                 assert complete_res.json()["status"] == "PROCESSING"
 
-                # Wait for worker to pick up job and transition DB -> READY
                 for _ in range(30):
                     async with AsyncSessionLocal() as db:
                         media = (
