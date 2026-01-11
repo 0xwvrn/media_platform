@@ -16,6 +16,7 @@ from worker.main import MediaWorker
 
 @pytest.mark.asyncio
 async def test_heartbeat_and_dead_worker_reaper():
+    """Verify heartbeat liveness keys and that abandoned jobs from dead workers get requeued."""
     redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
     stop = asyncio.Event()
     alive_id = "worker-alive-test"
@@ -24,6 +25,7 @@ async def test_heartbeat_and_dead_worker_reaper():
     dead_inflight = f"{INFLIGHT_PREFIX}{dead_id}"
 
     try:
+        # Clean up any stale test keys before starting.
         await redis.delete(
             QUEUE_JOBS,
             alive_inflight,
@@ -32,12 +34,14 @@ async def test_heartbeat_and_dead_worker_reaper():
             f"{HEARTBEAT_PREFIX}{dead_id}",
         )
 
+        # Start a heartbeat only for `alive_id`; `dead_id` has no heartbeat (simulates a crash).
         hb_task = asyncio.create_task(
             heartbeat_loop(redis, alive_id, stop, interval=0.2, ttl=5)
         )
         await asyncio.sleep(0.1)
         assert await redis.exists(f"{HEARTBEAT_PREFIX}{alive_id}") == 1
 
+        # Seed one in-flight job on each worker's private inflight list.
         alive_job = MediaJob(
             media_id="m-alive", original_filename="a.mp4", mime_type="video/mp4"
         )
@@ -47,15 +51,18 @@ async def test_heartbeat_and_dead_worker_reaper():
         await redis.lpush(alive_inflight, alive_job.model_dump_json())
         await redis.lpush(dead_inflight, dead_job.model_dump_json())
 
+        # Reaper must leave the alive worker's job alone and requeue ONLY the dead worker's job.
         requeued = await reap_dead_workers(redis)
         assert requeued == 1
         assert await redis.llen(dead_inflight) == 0
         assert await redis.llen(alive_inflight) == 1
 
+        # Confirm the dead worker's job landed back in the main pending queue.
         raw = await redis.rpop(QUEUE_JOBS)
         assert raw is not None
         assert MediaJob.model_validate_json(raw).media_id == "m-dead"
 
+        # Clean shutdown must delete the worker's heartbeat key immediately.
         stop.set()
         await hb_task
         assert await redis.exists(f"{HEARTBEAT_PREFIX}{alive_id}") == 0
@@ -66,13 +73,17 @@ async def test_heartbeat_and_dead_worker_reaper():
 
 @pytest.mark.asyncio
 async def test_worker_consumes_queued_job_end_to_end():
+    """Full loop: API uploads & queues job -> MediaWorker consumes -> DB becomes READY -> Pub/Sub fires."""
     async with lifespan(app):
         redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
         await redis.delete(QUEUE_JOBS)
+
+        # Subscribe to telemetry channel before triggering the upload.
         pubsub = redis.pubsub()
         await pubsub.subscribe("media:events")
         await pubsub.get_message(ignore_subscribe_messages=False, timeout=1.0)
 
+        # Run MediaWorker in the background while the test drives the HTTP API.
         transport = ASGITransport(app=app)
         worker = MediaWorker(concurrency=2, worker_id="worker-e2e-test")
         worker_task = asyncio.create_task(worker.run())
@@ -81,6 +92,7 @@ async def test_worker_consumes_queued_job_end_to_end():
             async with AsyncClient(
                 transport=transport, base_url="http://test"
             ) as client:
+                # Upload a single 512 KiB chunk and call /complete to enqueue a job.
                 payload = os.urandom(512 * 1024)
                 init_res = await client.post(
                     "/api/media/upload/init",
@@ -113,6 +125,7 @@ async def test_worker_consumes_queued_job_end_to_end():
                 assert complete_res.status_code == 200
                 assert complete_res.json()["status"] == "PROCESSING"
 
+                # Poll Postgres up to 3 seconds for the background worker to finish the job.
                 for _ in range(30):
                     async with AsyncSessionLocal() as db:
                         media = (
@@ -122,9 +135,11 @@ async def test_worker_consumes_queued_job_end_to_end():
                             break
                     await asyncio.sleep(0.1)
 
+                # Worker must have marked media READY and cleared its inflight entry via LREM.
                 assert media.status == MediaStatus.READY
                 assert await redis.llen(worker.inflight_key) == 0
 
+                # Verify both API ("upload.queued") and worker ("processing.*") events arrived.
                 events = []
                 while True:
                     msg = await pubsub.get_message(
@@ -139,8 +154,10 @@ async def test_worker_consumes_queued_job_end_to_end():
                 assert "processing.started" in events
                 assert "processing.ready" in events
 
+                # Clean up the test media row and disk chunk.
                 await client.delete(f"/api/media/{media_id}")
         finally:
+            # Signal graceful shutdown and wait for worker cleanup.
             worker.stop.set()
             await worker_task
             await pubsub.unsubscribe("media:events")
