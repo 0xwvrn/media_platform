@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy import text
 from backend.config import settings
-from backend.db import AsyncSessionLocal, engine
+from backend.db import engine
 from backend.media import router as media_router
 from backend.redis import close_redis, get_redis, init_redis
 
@@ -30,8 +30,8 @@ app = FastAPI(title="Media Processing Platform", version="0.1.0", lifespan=lifes
 
 @app.get("/health", tags=["system"])
 async def health_check():
-    async with AsyncSessionLocal() as session:
-        await session.execute(text("SELECT 1"))
+    async with engine.connect() as conn:
+        await conn.execute(text("SELECT 1"))
     redis_ok = await get_redis().ping()
     return {"postgres": "ok", "redis": "ok" if redis_ok else "error"}
 

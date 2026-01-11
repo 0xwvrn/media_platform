@@ -9,31 +9,17 @@ from backend.config import settings
 
 logger = logging.getLogger("backend.redis")
 
-QUEUE_JOBS = "queue:media:jobs"
-QUEUE_RETRY = "queue:media:retry"
-QUEUE_DLQ = "queue:media:dlq"
-INFLIGHT_PREFIX = "queue:media:inflight:"
-HEARTBEAT_PREFIX = "worker:heartbeat:"
+
+# --- Connection boilerplate ---
 
 _redis_client: Redis | None = None
-
-
-class MediaJob(BaseModel):
-    job_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    media_id: str
-    original_filename: str
-    mime_type: str
-    attempts: int = 0
-    max_retries: int = 3
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    last_error: str | None = None
 
 
 async def init_redis() -> Redis:
     global _redis_client
     _redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
     await _redis_client.ping()
-    logger.info("Connected to Redis/Valkey at %s", settings.REDIS_URL)
+    logger.info("Connected to Redis at %s", settings.REDIS_URL)
     return _redis_client
 
 
@@ -48,6 +34,26 @@ def get_redis() -> Redis:
     if _redis_client is None:
         raise RuntimeError("Redis client is not initialized")
     return _redis_client
+
+
+# --- Worker queue & pub/sub events ---
+
+QUEUE_JOBS = "queue:media:jobs"
+QUEUE_RETRY = "queue:media:retry"
+QUEUE_DLQ = "queue:media:dlq"
+INFLIGHT_PREFIX = "queue:media:inflight:"
+HEARTBEAT_PREFIX = "worker:heartbeat:"
+
+
+class MediaJob(BaseModel):
+    job_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    media_id: str
+    original_filename: str
+    mime_type: str
+    attempts: int = 0
+    max_retries: int = 3
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    last_error: str | None = None
 
 
 async def enqueue_media_job(redis: Redis, job: MediaJob) -> str:

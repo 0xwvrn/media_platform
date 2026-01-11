@@ -7,6 +7,7 @@ from backend.db import AsyncSessionLocal, engine
 from backend.models import Media, MediaStatus
 from backend.redis import (
     INFLIGHT_PREFIX,
+    QUEUE_DLQ,
     QUEUE_JOBS,
     MediaJob,
     close_redis,
@@ -15,6 +16,7 @@ from backend.redis import (
     publish_media_event,
 )
 from worker.heartbeat import heartbeat_loop, reaper_loop
+from worker.retry import move_to_dlq, retry_loop, schedule_retry
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,8 +50,51 @@ class MediaWorker:
             payload={"job_id": job.job_id, "status": MediaStatus.READY.value},
         )
 
+    async def _mark_failed(self, media_id: str, error: str) -> None:
+        async with AsyncSessionLocal() as db:
+            media = (
+                await db.execute(select(Media).where(Media.id == media_id))
+            ).scalar_one_or_none()
+            if media is not None:
+                media.status = MediaStatus.FAILED
+                media.error_message = error
+                await db.commit()
+
+    async def _handle_failure(
+        self, raw_payload: str, job: MediaJob | None, exc: Exception
+    ) -> None:
+        redis = get_redis()
+        if job is None:
+            await redis.lpush(QUEUE_DLQ, raw_payload)
+            return
+
+        job.attempts += 1
+        job.last_error = str(exc)
+
+        if job.attempts < job.max_retries:
+            await schedule_retry(redis, job)
+            await publish_media_event(
+                media_id=job.media_id,
+                event_type="processing.retrying",
+                payload={
+                    "job_id": job.job_id,
+                    "attempts": job.attempts,
+                    "error": job.last_error,
+                },
+            )
+            return
+
+        await move_to_dlq(redis, job)
+        await self._mark_failed(job.media_id, job.last_error)
+        await publish_media_event(
+            media_id=job.media_id,
+            event_type="processing.failed",
+            payload={"job_id": job.job_id, "error": job.last_error},
+        )
+
     async def _run_job(self, raw_payload: str) -> None:
         redis = get_redis()
+        job: MediaJob | None = None
         try:
             job = MediaJob.model_validate_json(raw_payload)
             logger.info("[%s] Processing job %s", self.worker_id, job.job_id)
@@ -62,6 +107,7 @@ class MediaWorker:
             await self.process_job(job)
         except Exception as exc:
             logger.exception("[%s] Job failed: %s", self.worker_id, exc)
+            await self._handle_failure(raw_payload, job, exc)
         finally:
             await redis.lrem(self.inflight_key, 1, raw_payload)
             self.semaphore.release()
@@ -71,6 +117,7 @@ class MediaWorker:
         bg_tasks = [
             asyncio.create_task(heartbeat_loop(redis, self.worker_id, self.stop)),
             asyncio.create_task(reaper_loop(redis, self.stop)),
+            asyncio.create_task(retry_loop(redis, self.stop)),
         ]
 
         logger.info("Worker %s started", self.worker_id)
