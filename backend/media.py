@@ -1,5 +1,5 @@
 import math
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,7 +7,13 @@ from sqlalchemy.orm import selectinload
 from backend.config import settings
 from backend.db import get_db
 from backend.models import Media, MediaChunk, MediaStatus
-from backend.redis import MediaJob, enqueue_media_job, get_redis, publish_media_event
+from backend.redis import (
+    AudioFormat,
+    MediaJob,
+    enqueue_media_job,
+    get_redis,
+    publish_media_event,
+)
 from backend.storage import sanitize_filename, storage
 
 router = APIRouter(prefix="/media", tags=["media"])
@@ -33,6 +39,14 @@ class InitUploadRequest(BaseModel):
 
 class CompleteUploadRequest(BaseModel):
     media_id: str = Field(min_length=1, max_length=36)
+    transcode: bool = False
+    audio_format: AudioFormat = "mp3"
+    normalize: bool = True
+
+
+class TranscodeRequest(BaseModel):
+    audio_format: AudioFormat = "mp3"
+    normalize: bool = True
 
 
 def _progress(uploaded: int, total: int) -> float:
@@ -49,6 +63,9 @@ def _serialize_media(media: Media) -> dict:
         "uploaded_chunks": media.uploaded_chunks,
         "status": media.status.value,
         "filepath": media.filepath,
+        "duration": media.duration,
+        "width": media.width,
+        "height": media.height,
         "error_message": media.error_message,
         "created_at": media.created_at.isoformat(),
         "updated_at": media.updated_at.isoformat(),
@@ -258,6 +275,9 @@ async def complete_upload(
         media_id=media.id,
         original_filename=media.original_filename,
         mime_type=media.mime_type,
+        transcode=payload.transcode,
+        audio_format=payload.audio_format,
+        normalize=payload.normalize,
     )
     try:
         job_id = await enqueue_media_job(get_redis(), job)
@@ -283,6 +303,46 @@ async def complete_upload(
         },
     )
 
+    return _serialize_media(media)
+
+
+@router.post("/{media_id}/transcode")
+async def transcode_media_endpoint(
+    media_id: str,
+    payload: TranscodeRequest = Body(default_factory=TranscodeRequest),
+    db: AsyncSession = Depends(get_db),
+):
+    media = (
+        await db.execute(select(Media).where(Media.id == media_id))
+    ).scalar_one_or_none()
+    if media is None:
+        raise HTTPException(status_code=404, detail="Media not found")
+    if media.status != MediaStatus.READY:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Can only transcode READY media (current status: {media.status.value})",
+        )
+
+    media.status = MediaStatus.PROCESSING
+    media.error_message = None
+    await db.commit()
+    await db.refresh(media)
+
+    job = MediaJob(
+        media_id=media.id,
+        original_filename=media.original_filename,
+        mime_type=media.mime_type,
+        transcode=True,
+        audio_format=payload.audio_format,
+        normalize=payload.normalize,
+    )
+    job_id = await enqueue_media_job(get_redis(), job)
+
+    await publish_media_event(
+        media_id=media.id,
+        event_type="transcode.queued",
+        payload={"job_id": job_id, "status": media.status.value},
+    )
     return _serialize_media(media)
 
 

@@ -1,11 +1,15 @@
 import asyncio
+import hashlib
 import json
 import os
+import tempfile
 import time
+from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 from backend.config import settings
 from backend.db import AsyncSessionLocal
 from backend.main import app, lifespan
@@ -20,6 +24,8 @@ from backend.redis import (
     close_redis,
     init_redis,
 )
+from backend.storage import storage
+from worker.ffmpeg import probe_media
 from worker.heartbeat import heartbeat_loop, reap_dead_workers
 from worker.main import MediaWorker
 from worker.retry import promote_due_retries, schedule_retry
@@ -322,3 +328,248 @@ async def test_worker_retries_and_routes_to_dlq_on_exhaustion():
         await pubsub.unsubscribe("media:events")
         await pubsub.aclose()
         await close_redis()
+
+
+@pytest.mark.asyncio
+async def test_lossless_upload_and_opt_in_ffmpeg_transcode():
+    """Verify default upload stays bit-for-bit lossless, and POST /transcode runs real FFmpeg."""
+    # Generate a real 1-second 320x240 video + 440Hz audio sample in a temp folder.
+    with tempfile.TemporaryDirectory() as tmp:
+        sample_path = Path(tmp) / "sample.mkv"
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=320x240:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "pcm_s16le",
+            str(sample_path),
+        )
+        await proc.wait()
+        assert proc.returncode == 0
+        raw_bytes = sample_path.read_bytes()
+
+    expected_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+    async with lifespan(app):
+        redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+        await redis.delete(QUEUE_JOBS, QUEUE_RETRY, QUEUE_DLQ)
+
+        worker = MediaWorker(concurrency=1, worker_id="worker-ffmpeg-test")
+        worker_task = asyncio.create_task(worker.run())
+
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                # 1. Default upload (transcode=False) must keep the exact original bytes.
+                init_res = await client.post(
+                    "/api/media/upload/init",
+                    json={
+                        "filename": "sample.mkv",
+                        "total_size": len(raw_bytes),
+                        "mime_type": "video/x-matroska",
+                        "chunk_count": 1,
+                        "chunk_size": len(raw_bytes),
+                    },
+                )
+                assert init_res.status_code == 201
+                media_id = init_res.json()["media_id"]
+
+                chunk_res = await client.put(
+                    "/api/media/upload/chunk",
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "x-media-id": media_id,
+                        "x-chunk-index": "0",
+                    },
+                    content=raw_bytes,
+                )
+                assert chunk_res.status_code == 200
+
+                complete_res = await client.post(
+                    "/api/media/upload/complete",
+                    json={"media_id": media_id},
+                )
+                assert complete_res.status_code == 200
+
+                # Wait for worker to finish lossless pass-through -> READY.
+                for _ in range(30):
+                    async with AsyncSessionLocal() as db:
+                        media = (
+                            await db.execute(
+                                select(Media)
+                                .options(selectinload(Media.chunks))
+                                .where(Media.id == media_id)
+                            )
+                        ).scalar_one()
+                        if media.status == MediaStatus.READY:
+                            break
+                    await asyncio.sleep(0.1)
+
+                assert media.status == MediaStatus.READY
+                stored_bytes = await storage.read_chunk(media.chunks[0].storage_key)
+                assert hashlib.sha256(stored_bytes).hexdigest() == expected_sha256
+
+                # 2. Trigger opt-in FFmpeg transcoding + audio normalization.
+                transcode_res = await client.post(f"/api/media/{media_id}/transcode")
+                assert transcode_res.status_code == 200
+                assert transcode_res.json()["status"] == "PROCESSING"
+
+                # Wait for FFmpeg job to finish and mark media READY with metadata.
+                for _ in range(100):
+                    async with AsyncSessionLocal() as db:
+                        media = (
+                            await db.execute(
+                                select(Media)
+                                .options(selectinload(Media.chunks))
+                                .where(Media.id == media_id)
+                            )
+                        ).scalar_one()
+                        if media.status == MediaStatus.READY:
+                            break
+                    await asyncio.sleep(0.1)
+
+                assert media.status == MediaStatus.READY
+                assert media.mime_type == "video/mp4"
+                assert media.width == 320
+                assert media.height == 240
+                assert media.duration is not None and media.duration > 0.5
+
+                # Confirm the re-chunked output on disk is a valid playable MP4.
+                with tempfile.TemporaryDirectory() as check_tmp:
+                    out_file = Path(check_tmp) / "rebuilt.mp4"
+                    with out_file.open("wb") as f:
+                        for c in sorted(media.chunks, key=lambda x: x.chunk_index):
+                            f.write(await storage.read_chunk(c.storage_key))
+                    probed = await probe_media(out_file)
+                    assert probed.has_video is True
+                    assert probed.has_audio is True
+                    assert probed.width == 320
+                    assert probed.height == 240
+
+                await client.delete(f"/api/media/{media_id}")
+        finally:
+            worker.stop.set()
+            await worker_task
+            await redis.delete(QUEUE_JOBS, QUEUE_RETRY, QUEUE_DLQ)
+            await redis.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("audio_format", "expected_mime", "normalize"),
+    [
+        ("flac", "audio/flac", False),
+        ("mp3", "audio/mpeg", True),
+        ("m4a", "audio/mp4", True),
+        ("opus", "audio/opus", True),
+    ],
+)
+async def test_selectable_audio_transcode_formats(
+    audio_format: str, expected_mime: str, normalize: bool
+):
+    """Verify a WAV file can be transcoded on demand into flac, mp3, m4a, or opus."""
+    with tempfile.TemporaryDirectory() as tmp:
+        wav_path = Path(tmp) / "track.wav"
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "pcm_s16le",
+            str(wav_path),
+        )
+        await proc.wait()
+        assert proc.returncode == 0
+        wav_bytes = wav_path.read_bytes()
+
+    async with lifespan(app):
+        redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+        await redis.delete(QUEUE_JOBS, QUEUE_RETRY, QUEUE_DLQ)
+
+        worker = MediaWorker(concurrency=1, worker_id=f"worker-audio-{audio_format}")
+        worker_task = asyncio.create_task(worker.run())
+
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                init_res = await client.post(
+                    "/api/media/upload/init",
+                    json={
+                        "filename": "track.wav",
+                        "total_size": len(wav_bytes),
+                        "mime_type": "audio/wav",
+                        "chunk_count": 1,
+                        "chunk_size": len(wav_bytes),
+                    },
+                )
+                assert init_res.status_code == 201
+                media_id = init_res.json()["media_id"]
+
+                await client.put(
+                    "/api/media/upload/chunk",
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "x-media-id": media_id,
+                        "x-chunk-index": "0",
+                    },
+                    content=wav_bytes,
+                )
+
+                # Request transcoding with the chosen audio format right at /complete.
+                complete_res = await client.post(
+                    "/api/media/upload/complete",
+                    json={
+                        "media_id": media_id,
+                        "transcode": True,
+                        "audio_format": audio_format,
+                        "normalize": normalize,
+                    },
+                )
+                assert complete_res.status_code == 200
+
+                for _ in range(100):
+                    async with AsyncSessionLocal() as db:
+                        media = (
+                            await db.execute(
+                                select(Media)
+                                .options(selectinload(Media.chunks))
+                                .where(Media.id == media_id)
+                            )
+                        ).scalar_one()
+                        if media.status == MediaStatus.READY:
+                            break
+                    await asyncio.sleep(0.1)
+
+                assert media.status == MediaStatus.READY
+                assert media.mime_type == expected_mime
+                assert media.total_size < len(wav_bytes)
+                assert media.duration is not None and media.duration > 0.5
+
+                await client.delete(f"/api/media/{media_id}")
+        finally:
+            worker.stop.set()
+            await worker_task
+            await redis.delete(QUEUE_JOBS, QUEUE_RETRY, QUEUE_DLQ)
+            await redis.aclose()

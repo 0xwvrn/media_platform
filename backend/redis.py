@@ -2,7 +2,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 from backend.config import settings
@@ -45,11 +45,17 @@ INFLIGHT_PREFIX = "queue:media:inflight:"
 HEARTBEAT_PREFIX = "worker:heartbeat:"
 
 
+AudioFormat = Literal["flac", "mp3", "m4a", "opus", "ogg", "wav"]
+
+
 class MediaJob(BaseModel):
     job_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     media_id: str
     original_filename: str
     mime_type: str
+    transcode: bool = False
+    audio_format: AudioFormat = "mp3"
+    normalize: bool = True
     attempts: int = 0
     max_retries: int = 3
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

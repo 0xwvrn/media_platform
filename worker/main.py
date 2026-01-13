@@ -1,10 +1,14 @@
 import asyncio
 import logging
 import signal
+import tempfile
 import uuid
-from sqlalchemy import select
+from pathlib import Path
+from sqlalchemy import delete, select
+from sqlalchemy.orm import selectinload
+from backend.config import settings
 from backend.db import AsyncSessionLocal, engine
-from backend.models import Media, MediaStatus
+from backend.models import Media, MediaChunk, MediaStatus
 from backend.redis import (
     INFLIGHT_PREFIX,
     QUEUE_DLQ,
@@ -15,6 +19,8 @@ from backend.redis import (
     init_redis,
     publish_media_event,
 )
+from backend.storage import storage
+from worker.ffmpeg import AUDIO_FORMATS, probe_media, transcode_media
 from worker.heartbeat import heartbeat_loop, reaper_loop
 from worker.retry import move_to_dlq, retry_loop, schedule_retry
 
@@ -35,11 +41,18 @@ class MediaWorker:
 
     async def process_job(self, job: MediaJob) -> None:
         async with AsyncSessionLocal() as db:
-            media = (
-                await db.execute(select(Media).where(Media.id == job.media_id))
-            ).scalar_one_or_none()
+            query = (
+                select(Media)
+                .options(selectinload(Media.chunks))
+                .where(Media.id == job.media_id)
+            )
+            media = (await db.execute(query)).scalar_one_or_none()
             if media is None:
                 return
+
+            if job.transcode:
+                await self._transcode_and_rechunk(db, job, media)
+
             media.status = MediaStatus.READY
             media.error_message = None
             await db.commit()
@@ -49,6 +62,85 @@ class MediaWorker:
             event_type="processing.ready",
             payload={"job_id": job.job_id, "status": MediaStatus.READY.value},
         )
+
+    async def _transcode_and_rechunk(self, db, job: MediaJob, media: Media) -> None:
+        old_keys = []
+        for chunk in media.chunks:
+            if chunk.storage_key:
+                old_keys.append(chunk.storage_key)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            raw_path = tmp_dir / f"in_{media.sanitized_filename}"
+
+            sorted_chunks = sorted(media.chunks, key=lambda c: c.chunk_index)
+            with raw_path.open("wb") as f:
+                for chunk in sorted_chunks:
+                    if chunk.storage_key:
+                        chunk_bytes = await storage.read_chunk(chunk.storage_key)
+                        f.write(chunk_bytes)
+
+            info = await probe_media(raw_path)
+            if info.has_video:
+                out_path = tmp_dir / "out.mp4"
+                out_mime = "video/mp4"
+            else:
+                fmt = AUDIO_FORMATS[job.audio_format]
+                out_path = tmp_dir / f"out{fmt['ext']}"
+                out_mime = fmt["mime"]
+
+            async def report_progress(percent: float) -> None:
+                await publish_media_event(
+                    media_id=job.media_id,
+                    event_type="processing.progress",
+                    payload={"job_id": job.job_id, "percent": percent},
+                )
+
+            await transcode_media(
+                raw_path,
+                out_path,
+                info,
+                audio_format=job.audio_format,
+                normalize=job.normalize,
+                on_progress=report_progress,
+            )
+
+            await storage.delete_media(media.id, old_keys)
+            await db.execute(delete(MediaChunk).where(MediaChunk.media_id == media.id))
+
+            chunk_size = settings.DEFAULT_CHUNK_SIZE
+            new_chunks = []
+            idx = 0
+            offset = 0
+
+            with out_path.open("rb") as f:
+                while True:
+                    data = f.read(chunk_size)
+                    if not data:
+                        break
+                    key = await storage.save_chunk(media.id, idx, data)
+                    new_chunks.append(
+                        MediaChunk(
+                            media_id=media.id,
+                            chunk_index=idx,
+                            byte_start=offset,
+                            byte_end=offset + len(data) - 1,
+                            size=len(data),
+                            storage_key=key,
+                            is_uploaded=True,
+                        )
+                    )
+                    offset += len(data)
+                    idx += 1
+
+            db.add_all(new_chunks)
+            media.total_size = out_path.stat().st_size
+            media.chunk_count = len(new_chunks)
+            media.uploaded_chunks = len(new_chunks)
+            media.duration = info.duration
+            media.width = info.width
+            media.height = info.height
+            media.mime_type = out_mime
 
     async def _mark_failed(self, media_id: str, error: str) -> None:
         async with AsyncSessionLocal() as db:
