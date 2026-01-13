@@ -39,6 +39,12 @@ type UploadStatus struct {
 	MissingChunkIndexes []int   `json:"missing_chunk_indexes"`
 }
 
+type UploadOptions struct {
+	Transcode   bool
+	AudioFormat string
+	Normalize   bool
+}
+
 type UploadResult struct {
 	MediaID string
 	Paused  bool
@@ -120,8 +126,26 @@ func (c *APIClient) GetUploadStatus(ctx context.Context, mediaID string) (Upload
 	return st, err
 }
 
-func (c *APIClient) CompleteUpload(ctx context.Context, mediaID string) error {
-	return c.doJSON(ctx, http.MethodPost, "/api/media/upload/complete", map[string]string{"media_id": mediaID}, http.StatusOK, nil)
+func (c *APIClient) CompleteUpload(ctx context.Context, mediaID string, opts UploadOptions) error {
+	audioFmt := opts.AudioFormat
+	if audioFmt == "" {
+		audioFmt = "mp3"
+	}
+	payload := map[string]any{
+		"media_id":     mediaID,
+		"transcode":    opts.Transcode,
+		"audio_format": audioFmt,
+		"normalize":    opts.Normalize,
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/media/upload/complete", payload, http.StatusOK, nil)
+}
+
+func (c *APIClient) TranscodeMedia(ctx context.Context, mediaID, audioFormat string, normalize bool) error {
+	payload := map[string]any{
+		"audio_format": audioFormat,
+		"normalize":    normalize,
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/media/"+mediaID+"/transcode", payload, http.StatusOK, nil)
 }
 
 func (c *APIClient) UploadChunk(ctx context.Context, mediaID string, index int, data []byte) error {
@@ -149,6 +173,7 @@ func (c *APIClient) UploadFile(
 	ctx context.Context,
 	rawPath string,
 	resumeMediaID string,
+	opts UploadOptions,
 	onProgress func(mediaID string, done, total int),
 ) UploadResult {
 	path := cleanPath(rawPath)
@@ -227,7 +252,7 @@ func (c *APIClient) UploadFile(
 		}
 	}
 
-	if err := c.CompleteUpload(ctx, mediaID); err != nil {
+	if err := c.CompleteUpload(ctx, mediaID, opts); err != nil {
 		return UploadResult{MediaID: mediaID, Err: err}
 	}
 	return UploadResult{MediaID: mediaID}

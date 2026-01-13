@@ -19,7 +19,7 @@ from backend.redis import (
     init_redis,
     publish_media_event,
 )
-from backend.storage import storage
+from backend.storage import sanitize_filename, storage
 from worker.ffmpeg import AUDIO_FORMATS, probe_media, transcode_media
 from worker.heartbeat import heartbeat_loop, reaper_loop
 from worker.retry import move_to_dlq, retry_loop, schedule_retry
@@ -82,11 +82,13 @@ class MediaWorker:
 
             info = await probe_media(raw_path)
             if info.has_video:
+                out_ext = ".mp4"
                 out_path = tmp_dir / "out.mp4"
                 out_mime = "video/mp4"
             else:
                 fmt = AUDIO_FORMATS[job.audio_format]
-                out_path = tmp_dir / f"out{fmt['ext']}"
+                out_ext = fmt["ext"]
+                out_path = tmp_dir / f"out{out_ext}"
                 out_mime = fmt["mime"]
 
             async def report_progress(percent: float) -> None:
@@ -134,6 +136,9 @@ class MediaWorker:
                     idx += 1
 
             db.add_all(new_chunks)
+            new_name = Path(media.original_filename).stem + out_ext
+            media.original_filename = new_name
+            media.sanitized_filename = sanitize_filename(new_name)
             media.total_size = out_path.stat().st_size
             media.chunk_count = len(new_chunks)
             media.uploaded_chunks = len(new_chunks)

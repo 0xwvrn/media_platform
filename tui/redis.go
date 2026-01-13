@@ -19,8 +19,10 @@ func ListenRedisEvents(ctx context.Context, addr string, p *tea.Program) {
 	defer rdb.Close()
 
 	if err := rdb.Ping(ctx).Err(); err != nil {
+		p.Send(redisStatusMsg(false))
 		return
 	}
+	p.Send(redisStatusMsg(true))
 
 	sub := rdb.Subscribe(ctx, "media:events")
 	defer sub.Close()
