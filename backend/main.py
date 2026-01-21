@@ -2,10 +2,10 @@ import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy import text
-from backend.config import settings
-from backend.db import engine
-from backend.media import router as media_router
-from backend.redis import close_redis, get_redis, init_redis
+from backend.api.media import router as media_router
+from backend.core.config import settings
+from backend.core.db import engine
+from backend.core.redis import close_redis, get_redis, init_redis
 
 logging.basicConfig(
     level=logging.INFO,

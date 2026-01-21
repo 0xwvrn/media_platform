@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import DeclarativeBase
-from backend.config import settings
+from backend.core.config import settings
 
 
 class Base(DeclarativeBase):

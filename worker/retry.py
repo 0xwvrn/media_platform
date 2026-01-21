@@ -2,7 +2,7 @@ import asyncio
 import logging
 import time
 from redis.asyncio import Redis
-from backend.redis import QUEUE_DLQ, QUEUE_JOBS, QUEUE_RETRY, MediaJob
+from backend.core.redis import QUEUE_DLQ, QUEUE_JOBS, QUEUE_RETRY, MediaJob
 from worker.heartbeat import _sleep_or_stop
 
 logger = logging.getLogger("worker.retry")

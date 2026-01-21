@@ -6,10 +6,9 @@ import uuid
 from pathlib import Path
 from sqlalchemy import delete, select
 from sqlalchemy.orm import selectinload
-from backend.config import settings
-from backend.db import AsyncSessionLocal, engine
-from backend.models import Media, MediaChunk, MediaStatus
-from backend.redis import (
+from backend.core.config import settings
+from backend.core.db import AsyncSessionLocal, engine
+from backend.core.redis import (
     INFLIGHT_PREFIX,
     QUEUE_DLQ,
     QUEUE_JOBS,
@@ -19,7 +18,15 @@ from backend.redis import (
     init_redis,
     publish_media_event,
 )
-from backend.storage import sanitize_filename, storage
+from backend.models import Media, MediaChunk, MediaStatus
+from backend.storage import (
+    delete_media_chunks,
+    discord_storage,
+    is_discord_key,
+    read_chunk_bytes,
+    sanitize_filename,
+    staging,
+)
 from worker.ffmpeg import AUDIO_FORMATS, probe_media, transcode_media
 from worker.heartbeat import heartbeat_loop, reaper_loop
 from worker.retry import move_to_dlq, retry_loop, schedule_retry
@@ -53,14 +60,16 @@ class MediaWorker:
             if job.transcode:
                 await self._transcode_and_rechunk(db, job, media)
 
-            media.status = MediaStatus.READY
+            await self._upload_chunks_to_discord(db, job, media)
+
+            media.status = MediaStatus.DONE
             media.error_message = None
             await db.commit()
 
         await publish_media_event(
             media_id=job.media_id,
-            event_type="processing.ready",
-            payload={"job_id": job.job_id, "status": MediaStatus.READY.value},
+            event_type="processing.done",
+            payload={"job_id": job.job_id, "status": MediaStatus.DONE.value},
         )
 
     async def _transcode_and_rechunk(self, db, job: MediaJob, media: Media) -> None:
@@ -77,7 +86,7 @@ class MediaWorker:
             with raw_path.open("wb") as f:
                 for chunk in sorted_chunks:
                     if chunk.storage_key:
-                        chunk_bytes = await storage.read_chunk(chunk.storage_key)
+                        chunk_bytes = await read_chunk_bytes(chunk.storage_key)
                         f.write(chunk_bytes)
 
             info = await probe_media(raw_path)
@@ -107,7 +116,7 @@ class MediaWorker:
                 on_progress=report_progress,
             )
 
-            await storage.delete_media(media.id, old_keys)
+            await delete_media_chunks(media.id, old_keys)
             await db.execute(delete(MediaChunk).where(MediaChunk.media_id == media.id))
 
             chunk_size = settings.DEFAULT_CHUNK_SIZE
@@ -120,7 +129,7 @@ class MediaWorker:
                     data = f.read(chunk_size)
                     if not data:
                         break
-                    key = await storage.save_chunk(media.id, idx, data)
+                    key = await staging.save_chunk(media.id, idx, data)
                     new_chunks.append(
                         MediaChunk(
                             media_id=media.id,
@@ -146,6 +155,42 @@ class MediaWorker:
             media.width = info.width
             media.height = info.height
             media.mime_type = out_mime
+            await db.flush()
+            await db.refresh(media, attribute_names=["chunks"])
+
+    async def _upload_chunks_to_discord(self, db, job: MediaJob, media: Media) -> None:
+        sorted_chunks = sorted(media.chunks, key=lambda c: c.chunk_index)
+        total = len(sorted_chunks)
+        staging_keys = []
+
+        for idx, chunk in enumerate(sorted_chunks, start=1):
+            if not chunk.storage_key or is_discord_key(chunk.storage_key):
+                continue
+
+            staging_key = chunk.storage_key
+            chunk_bytes = await staging.read_chunk(staging_key)
+            discord_key = await discord_storage.save_chunk(
+                media.id, chunk.chunk_index, chunk_bytes
+            )
+
+            # Commit per chunk so retries skip chunks already uploaded to Discord.
+            chunk.storage_key = discord_key
+            await db.commit()
+            staging_keys.append(staging_key)
+
+            await publish_media_event(
+                media_id=job.media_id,
+                event_type="processing.discord_upload",
+                payload={
+                    "job_id": job.job_id,
+                    "uploaded_chunks": idx,
+                    "chunk_count": total,
+                    "percent": round((idx / total) * 100.0, 1),
+                },
+            )
+
+        if staging_keys:
+            await staging.delete_media(media.id, staging_keys)
 
     async def _mark_failed(self, media_id: str, error: str) -> None:
         async with AsyncSessionLocal() as db:

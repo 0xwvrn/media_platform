@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from redis.asyncio import Redis
-from backend.redis import HEARTBEAT_PREFIX, INFLIGHT_PREFIX, QUEUE_JOBS
+from backend.core.redis import HEARTBEAT_PREFIX, INFLIGHT_PREFIX, QUEUE_JOBS
 
 logger = logging.getLogger("worker.heartbeat")
 

@@ -7,8 +7,8 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
 
-from backend.config import settings
-from backend.db import Base
+from backend.core.config import settings
+from backend.core.db import Base
 import backend.models  # noqa: F401 - register models with Base.metadata
 
 # this is the Alembic Config object, which provides

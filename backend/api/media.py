@@ -1,75 +1,35 @@
-import math
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, status
-from pydantic import BaseModel, Field, model_validator
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
-from backend.config import settings
-from backend.db import get_db
-from backend.models import Media, MediaChunk, MediaStatus
-from backend.redis import (
-    AudioFormat,
+from backend.api.schemas import (
+    CompleteUploadRequest,
+    InitUploadRequest,
+    TranscodeRequest,
+    serialize_media,
+)
+from backend.core.config import settings
+from backend.core.db import get_db
+from backend.core.redis import (
     MediaJob,
     enqueue_media_job,
     get_redis,
     publish_media_event,
 )
-from backend.storage import sanitize_filename, storage
+from backend.models import Media, MediaChunk, MediaStatus
+from backend.storage import (
+    delete_media_chunks,
+    read_chunk_bytes,
+    sanitize_filename,
+    staging,
+)
 
 router = APIRouter(prefix="/media", tags=["media"])
 
 
-class InitUploadRequest(BaseModel):
-    filename: str = Field(min_length=1, max_length=255)
-    total_size: int = Field(gt=0)
-    mime_type: str = Field(min_length=1, max_length=128)
-    chunk_count: int = Field(gt=0)
-    chunk_size: int = Field(gt=0)
-
-    @model_validator(mode="after")
-    def validate_chunk_math(self) -> "InitUploadRequest":
-        expected = math.ceil(self.total_size / self.chunk_size)
-        if self.chunk_count != expected:
-            raise ValueError(
-                f"chunk_count ({self.chunk_count}) does not match "
-                f"ceil(total_size / chunk_size) ({expected})"
-            )
-        return self
-
-
-class CompleteUploadRequest(BaseModel):
-    media_id: str = Field(min_length=1, max_length=36)
-    transcode: bool = False
-    audio_format: AudioFormat = "mp3"
-    normalize: bool = True
-
-
-class TranscodeRequest(BaseModel):
-    audio_format: AudioFormat = "mp3"
-    normalize: bool = True
-
-
 def _progress(uploaded: int, total: int) -> float:
     return round((uploaded / total) * 100.0, 2) if total > 0 else 0.0
-
-
-def _serialize_media(media: Media) -> dict:
-    return {
-        "id": media.id,
-        "original_filename": media.original_filename,
-        "mime_type": media.mime_type,
-        "total_size": media.total_size,
-        "chunk_count": media.chunk_count,
-        "uploaded_chunks": media.uploaded_chunks,
-        "status": media.status.value,
-        "filepath": media.filepath,
-        "duration": media.duration,
-        "width": media.width,
-        "height": media.height,
-        "error_message": media.error_message,
-        "created_at": media.created_at.isoformat(),
-        "updated_at": media.updated_at.isoformat(),
-    }
 
 
 @router.get("")
@@ -79,7 +39,7 @@ async def list_media(db: AsyncSession = Depends(get_db)):
         .scalars()
         .all()
     )
-    return [_serialize_media(m) for m in items]
+    return [serialize_media(m) for m in items]
 
 
 @router.post("/upload/init", status_code=status.HTTP_201_CREATED)
@@ -179,7 +139,7 @@ async def upload_chunk(
             detail=f"Chunk size mismatch: expected {chunk.size} bytes, got {len(body)}",
         )
 
-    storage_key = await storage.save_chunk(media_id, chunk_index, body)
+    storage_key = await staging.save_chunk(media_id, chunk_index, body)
 
     locked_chunk = (
         await db.execute(
@@ -303,7 +263,7 @@ async def complete_upload(
         },
     )
 
-    return _serialize_media(media)
+    return serialize_media(media)
 
 
 @router.post("/{media_id}/transcode")
@@ -317,10 +277,10 @@ async def transcode_media_endpoint(
     ).scalar_one_or_none()
     if media is None:
         raise HTTPException(status_code=404, detail="Media not found")
-    if media.status != MediaStatus.READY:
+    if media.status != MediaStatus.DONE:
         raise HTTPException(
             status_code=409,
-            detail=f"Can only transcode READY media (current status: {media.status.value})",
+            detail=f"Can only transcode DONE media (current status: {media.status.value})",
         )
 
     media.status = MediaStatus.PROCESSING
@@ -343,7 +303,46 @@ async def transcode_media_endpoint(
         event_type="transcode.queued",
         payload={"job_id": job_id, "status": media.status.value},
     )
-    return _serialize_media(media)
+    return serialize_media(media)
+
+
+@router.get("/{media_id}/download")
+async def download_media(media_id: str, db: AsyncSession = Depends(get_db)):
+    media = (
+        await db.execute(
+            select(Media)
+            .options(selectinload(Media.chunks))
+            .where(Media.id == media_id)
+        )
+    ).scalar_one_or_none()
+    if media is None:
+        raise HTTPException(status_code=404, detail="Media not found")
+    if media.status != MediaStatus.DONE:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Can only download DONE media (current status: {media.status.value})",
+        )
+
+    sorted_chunks = sorted(media.chunks, key=lambda c: c.chunk_index)
+    chunk_keys = [c.storage_key for c in sorted_chunks if c.storage_key]
+    if not chunk_keys or len(chunk_keys) != len(sorted_chunks):
+        raise HTTPException(status_code=500, detail="Media chunks are missing")
+
+    total_bytes = sum(c.size for c in sorted_chunks)
+
+    async def stream_chunks():
+        for key in chunk_keys:
+            yield await read_chunk_bytes(key)
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{media.sanitized_filename}"',
+        "Content-Length": str(total_bytes),
+    }
+    return StreamingResponse(
+        stream_chunks(),
+        media_type=media.mime_type or "application/octet-stream",
+        headers=headers,
+    )
 
 
 @router.delete("/{media_id}")
@@ -359,7 +358,7 @@ async def delete_media(media_id: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Media not found")
 
     chunk_keys = [c.storage_key for c in media.chunks if c.storage_key]
-    await storage.delete_media(media_id, chunk_keys)
+    await delete_media_chunks(media_id, chunk_keys)
     await db.delete(media)
     await db.commit()
 

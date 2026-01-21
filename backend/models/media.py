@@ -15,14 +15,14 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from backend.db import Base
+from backend.core.db import Base
 
 
 class MediaStatus(str, enum.Enum):
     UPLOADING = "UPLOADING"
     REASSEMBLING = "REASSEMBLING"
     PROCESSING = "PROCESSING"
-    READY = "READY"
+    DONE = "DONE"
     FAILED = "FAILED"
 
 

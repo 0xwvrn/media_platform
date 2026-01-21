@@ -5,9 +5,9 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
-from backend.config import settings
+from backend.core.config import settings
 
-logger = logging.getLogger("backend.redis")
+logger = logging.getLogger("backend.core.redis")
 
 
 # --- Connection boilerplate ---

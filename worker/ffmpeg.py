@@ -64,7 +64,11 @@ async def probe_media(input_path: Path) -> MediaInfo:
 
     for stream in data.get("streams", []):
         codec_type = stream.get("codec_type")
-        if codec_type == "video" and not info.has_video:
+        disposition = stream.get("disposition", {})
+        is_cover_art = (
+            disposition.get("attached_pic") == 1 or disposition.get("still_image") == 1
+        )
+        if codec_type == "video" and not is_cover_art and not info.has_video:
             info.has_video = True
             if "width" in stream:
                 info.width = int(stream["width"])
@@ -96,7 +100,18 @@ async def transcode_media(
 
     if info.has_video:
         cmd.extend(
-            ["-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p"]
+            [
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+            ]
         )
     else:
         cmd.append("-vn")
