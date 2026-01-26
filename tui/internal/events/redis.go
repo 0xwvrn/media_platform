@@ -1,10 +1,9 @@
-package main
+package events
 
 import (
 	"context"
 	"encoding/json"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -14,15 +13,15 @@ type MediaEvent struct {
 	Data    map[string]any `json:"data"`
 }
 
-func ListenRedisEvents(ctx context.Context, addr string, p *tea.Program) {
+func Listen(ctx context.Context, addr string, onStatus func(bool), onEvent func(MediaEvent)) {
 	rdb := redis.NewClient(&redis.Options{Addr: addr})
 	defer rdb.Close()
 
 	if err := rdb.Ping(ctx).Err(); err != nil {
-		p.Send(redisStatusMsg(false))
+		onStatus(false)
 		return
 	}
-	p.Send(redisStatusMsg(true))
+	onStatus(true)
 
 	sub := rdb.Subscribe(ctx, "media:events")
 	defer sub.Close()
@@ -38,7 +37,7 @@ func ListenRedisEvents(ctx context.Context, addr string, p *tea.Program) {
 			}
 			var ev MediaEvent
 			if json.Unmarshal([]byte(msg.Payload), &ev) == nil {
-				p.Send(redisEventMsg(ev))
+				onEvent(ev)
 			}
 		}
 	}

@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"media-platform/tui/internal/paths"
 )
 
 const chunkSize = 8 * 1024 * 1024
@@ -51,19 +53,28 @@ type UploadResult struct {
 	Err     error
 }
 
-type APIClient struct {
-	baseURL string
-	http    *http.Client
+type DownloadResult struct {
+	MediaID string
+	Path    string
+	Bytes   int64
+	Err     error
 }
 
-func NewAPIClient(baseURL string) *APIClient {
-	return &APIClient{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		http:    &http.Client{Timeout: 60 * time.Second},
+type Client struct {
+	BaseURL    string
+	http       *http.Client
+	streamHTTP *http.Client
+}
+
+func NewClient(baseURL string) *Client {
+	return &Client{
+		BaseURL:    strings.TrimRight(baseURL, "/"),
+		http:       &http.Client{Timeout: 60 * time.Second},
+		streamHTTP: &http.Client{},
 	}
 }
 
-func (c *APIClient) doJSON(ctx context.Context, method, path string, payload any, wantStatus int, out any) error {
+func (c *Client) doJSON(ctx context.Context, method, path string, payload any, wantStatus int, out any) error {
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -73,7 +84,7 @@ func (c *APIClient) doJSON(ctx context.Context, method, path string, payload any
 		body = bytes.NewReader(raw)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
 	if err != nil {
 		return err
 	}
@@ -96,16 +107,16 @@ func (c *APIClient) doJSON(ctx context.Context, method, path string, payload any
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-func (c *APIClient) ListMedia(ctx context.Context) ([]MediaItem, error) {
+func (c *Client) ListMedia(ctx context.Context) ([]MediaItem, error) {
 	var items []MediaItem
 	return items, c.doJSON(ctx, http.MethodGet, "/api/media", nil, http.StatusOK, &items)
 }
 
-func (c *APIClient) DeleteMedia(ctx context.Context, mediaID string) error {
+func (c *Client) DeleteMedia(ctx context.Context, mediaID string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/api/media/"+mediaID, nil, http.StatusOK, nil)
 }
 
-func (c *APIClient) InitUpload(ctx context.Context, filename string, totalSize int64, mimeType string, chunkCount int) (string, error) {
+func (c *Client) InitUpload(ctx context.Context, filename string, totalSize int64, mimeType string, chunkCount int) (string, error) {
 	var out struct {
 		MediaID string `json:"media_id"`
 	}
@@ -120,13 +131,13 @@ func (c *APIClient) InitUpload(ctx context.Context, filename string, totalSize i
 	return out.MediaID, err
 }
 
-func (c *APIClient) GetUploadStatus(ctx context.Context, mediaID string) (UploadStatus, error) {
+func (c *Client) GetUploadStatus(ctx context.Context, mediaID string) (UploadStatus, error) {
 	var st UploadStatus
 	err := c.doJSON(ctx, http.MethodGet, "/api/media/upload/"+mediaID+"/status", nil, http.StatusOK, &st)
 	return st, err
 }
 
-func (c *APIClient) CompleteUpload(ctx context.Context, mediaID string, opts UploadOptions) error {
+func (c *Client) CompleteUpload(ctx context.Context, mediaID string, opts UploadOptions) error {
 	audioFmt := opts.AudioFormat
 	if audioFmt == "" {
 		audioFmt = "mp3"
@@ -140,7 +151,7 @@ func (c *APIClient) CompleteUpload(ctx context.Context, mediaID string, opts Upl
 	return c.doJSON(ctx, http.MethodPost, "/api/media/upload/complete", payload, http.StatusOK, nil)
 }
 
-func (c *APIClient) TranscodeMedia(ctx context.Context, mediaID, audioFormat string, normalize bool) error {
+func (c *Client) TranscodeMedia(ctx context.Context, mediaID, audioFormat string, normalize bool) error {
 	payload := map[string]any{
 		"audio_format": audioFormat,
 		"normalize":    normalize,
@@ -148,8 +159,8 @@ func (c *APIClient) TranscodeMedia(ctx context.Context, mediaID, audioFormat str
 	return c.doJSON(ctx, http.MethodPost, "/api/media/"+mediaID+"/transcode", payload, http.StatusOK, nil)
 }
 
-func (c *APIClient) UploadChunk(ctx context.Context, mediaID string, index int, data []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+"/api/media/upload/chunk", bytes.NewReader(data))
+func (c *Client) UploadChunk(ctx context.Context, mediaID string, index int, data []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.BaseURL+"/api/media/upload/chunk", bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -169,14 +180,14 @@ func (c *APIClient) UploadChunk(ctx context.Context, mediaID string, index int, 
 	return nil
 }
 
-func (c *APIClient) UploadFile(
+func (c *Client) UploadFile(
 	ctx context.Context,
 	rawPath string,
 	resumeMediaID string,
 	opts UploadOptions,
 	onProgress func(mediaID string, done, total int),
 ) UploadResult {
-	path := cleanPath(rawPath)
+	path := paths.Clean(rawPath)
 	f, err := os.Open(path)
 	if err != nil {
 		return UploadResult{MediaID: resumeMediaID, Err: err}
@@ -258,14 +269,81 @@ func (c *APIClient) UploadFile(
 	return UploadResult{MediaID: mediaID}
 }
 
-func cleanPath(raw string) string {
-	p := strings.Trim(strings.TrimSpace(raw), `"'`)
-	if strings.HasPrefix(p, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, p[2:])
+func (c *Client) DownloadFile(
+	ctx context.Context,
+	mediaID string,
+	destPath string,
+	onProgress func(written, total int64),
+) DownloadResult {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/api/media/"+mediaID+"/download", nil)
+	if err != nil {
+		return DownloadResult{MediaID: mediaID, Path: destPath, Err: err}
+	}
+
+	resp, err := c.streamHTTP.Do(req)
+	if err != nil {
+		return DownloadResult{MediaID: mediaID, Path: destPath, Err: err}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return DownloadResult{MediaID: mediaID, Path: destPath, Err: readAPIError(resp)}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return DownloadResult{MediaID: mediaID, Path: destPath, Err: err}
+	}
+
+	partPath := destPath + ".part"
+	f, err := os.Create(partPath)
+	if err != nil {
+		return DownloadResult{MediaID: mediaID, Path: destPath, Err: err}
+	}
+	renamed := false
+	defer func() {
+		_ = f.Close()
+		if !renamed {
+			_ = os.Remove(partPath)
+		}
+	}()
+
+	total := resp.ContentLength
+	var written int64
+	buf := make([]byte, 64*1024)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, wErr := f.Write(buf[:n]); wErr != nil {
+				return DownloadResult{MediaID: mediaID, Path: destPath, Err: wErr}
+			}
+			written += int64(n)
+			if onProgress != nil {
+				onProgress(written, total)
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return DownloadResult{MediaID: mediaID, Path: destPath, Err: readErr}
 		}
 	}
-	return p
+
+	if total > 0 && written != total {
+		return DownloadResult{
+			MediaID: mediaID,
+			Path:    destPath,
+			Err:     fmt.Errorf("incomplete download: got %d of %d bytes", written, total),
+		}
+	}
+	if err := f.Close(); err != nil {
+		return DownloadResult{MediaID: mediaID, Path: destPath, Err: err}
+	}
+	if err := os.Rename(partPath, destPath); err != nil {
+		return DownloadResult{MediaID: mediaID, Path: destPath, Err: err}
+	}
+	renamed = true
+	return DownloadResult{MediaID: mediaID, Path: destPath, Bytes: written}
 }
 
 func readAPIError(resp *http.Response) error {
